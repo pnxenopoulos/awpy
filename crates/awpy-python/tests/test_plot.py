@@ -11,7 +11,9 @@ import numpy as np
 import polars as pl
 import pytest
 from awpy import plot
-from awpy._encounter_gif import _frame_times, _save
+from awpy.plot import frames, navigation
+from awpy.plot.encounters import _frame_times, _save
+from awpy.plot.players import _BOMB_CARRIER_BORDER, _MARKER_RADIUS_PT
 from PIL import Image
 
 matplotlib.use("Agg")
@@ -49,6 +51,15 @@ def cache(asset_cache: Path) -> Path:
 def _close_figures():
     yield
     plt.close("all")
+
+
+@pytest.mark.parametrize(
+    "module", ["maps", "players", "frames", "navigation", "heatmaps", "win_prob", "encounters"]
+)
+def test_plot_reexports_each_modules_public_api(module):
+    feature = getattr(plot, module)
+    for name in feature.__all__:
+        assert getattr(plot, name) is getattr(feature, name)
 
 
 # --- coordinates ---------------------------------------------------------------
@@ -139,7 +150,7 @@ def test_frame_bomb_carrier_border(cache: Path) -> None:
     # No extra artist: the carrier's own marker edge turns red.
     assert len(ax.collections) == 2
     edges = [tuple(c.get_edgecolor()[0]) for c in ax.collections]
-    assert mcolors.to_rgba(plot._BOMB_CARRIER_BORDER) in edges
+    assert mcolors.to_rgba(_BOMB_CARRIER_BORDER) in edges
     assert mcolors.to_rgba("black") in edges
 
 
@@ -148,7 +159,9 @@ def test_frame_planted_bomb_border(cache: Path) -> None:
 
     fig, ax = plot.frame("de_flat", [], bomb=(0.0, 0.0, 0.0), bomb_planted=True)
     assert len(ax.collections) == 1  # just the diamond, with a green edge
-    assert tuple(ax.collections[0].get_edgecolor()[0]) == mcolors.to_rgba(plot._BOMB_PLANTED_BORDER)
+    assert tuple(ax.collections[0].get_edgecolor()[0]) == mcolors.to_rgba(
+        frames._BOMB_PLANTED_BORDER
+    )
     # Unplanted: the diamond keeps its black edge.
     fig, ax = plot.frame("de_flat", [], bomb=(0.0, 0.0, 0.0))
     assert tuple(ax.collections[0].get_edgecolor()[0]) == mcolors.to_rgba("black")
@@ -185,7 +198,7 @@ def test_frame_grenade_color_by_type(cache: Path) -> None:
         ],
     )
     got = [tuple(coll.get_facecolor()[0]) for coll in ax.collections]
-    assert got[0] == mcolors.to_rgba(plot._FIRE_COLOR)
+    assert got[0] == mcolors.to_rgba(frames._FIRE_COLOR)
     assert got[1] == mcolors.to_rgba("magenta")
 
 
@@ -531,7 +544,7 @@ def test_player_bars_sit_below_the_marker(cache: Path) -> None:
         centre = ax.transData.transform(centre_px)
         top = bar.get_transform().transform((bar.get_x(), bar.get_y()))
         gap_px = abs(top[1] - centre[1])
-        marker_radius_px = plot._MARKER_RADIUS_PT * dpi / 72.0
+        marker_radius_px = _MARKER_RADIUS_PT * dpi / 72.0
         assert gap_px >= marker_radius_px, (
             f"at {dpi} dpi the bar's top edge is {gap_px:.1f}px from the marker "
             f"centre, inside its {marker_radius_px:.1f}px radius"
@@ -589,7 +602,6 @@ def _snapshot_row(**over) -> dict:
 def fake_map_control(monkeypatch: pytest.MonkeyPatch):
     """Stub out the compute layer and the nav mesh so only the drawing is exercised."""
     import awpy
-    import awpy.plot as plot_mod
     import polars as pl
 
     control = pl.DataFrame(
@@ -604,7 +616,7 @@ def fake_map_control(monkeypatch: pytest.MonkeyPatch):
             "size": [100.0],
         }
     )
-    monkeypatch.setattr(plot_mod, "map_control_at", lambda *a, **k: control)
+    monkeypatch.setattr(navigation, "map_control_at", lambda *a, **k: control)
     monkeypatch.setattr(awpy, "NavMesh", lambda *a, **k: FakeNav({1: _square(0, 0)}))
 
 
@@ -616,12 +628,11 @@ def test_map_control_draws_players_with_hp_and_armor(
     `map_control` used to build a partial `Player` — hp but no armor — so the armor
     bar was silently dropped even though the snapshot has the value.
     """
-    import awpy.plot as plot_mod
 
     drawn: list[plot.Player] = []
-    real_draw = plot_mod._draw_player
+    real_draw = navigation._draw_player
     monkeypatch.setattr(
-        plot_mod,
+        navigation,
         "_draw_player",
         lambda ax, px, py, player, alpha: (
             drawn.append(player),
@@ -678,5 +689,5 @@ def test_yaw_tick_direction_and_length(
 ) -> None:
     """Check the direction and length in display coordinates (+y up)."""
     fig, ax = plot.frame("de_flat", [plot.Player(x=0.0, y=0.0, side="ct", yaw=yaw)])
-    expected = tuple(component * plot._MARKER_RADIUS_PT for component in direction)
+    expected = tuple(component * _MARKER_RADIUS_PT for component in direction)
     assert _yaw_tick_offset(ax) == pytest.approx(expected, abs=1e-9)

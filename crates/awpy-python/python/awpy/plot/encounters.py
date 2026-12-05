@@ -19,11 +19,17 @@ from matplotlib.patches import Rectangle
 from matplotlib.transforms import Bbox
 from PIL import Image
 
-from awpy import WEAPONS, plot
+from awpy import WEAPONS
 from awpy._win_prob_features import ENEMY_ATTACK, recording_for, round_windows
+
+from .frames import _FIRE_COLOR
+from .maps import RADAR_SIZE, is_lower_level, radar, world_to_pixel
+from .players import CT_COLOR, T_COLOR, Player, _draw_player
 
 if TYPE_CHECKING:
     from awpy import Demo
+
+__all__ = ["encounter_gif"]
 
 _BG = "#10181e"
 _TEXT = "#f0f5f6"
@@ -105,13 +111,13 @@ def _radar_states(source: Demo, ticks: list[int], ids: list[int], version: int |
         if state["health"] <= 0 and key in last_alive:
             point, lower = last_alive[key]
         elif state["x"] is not None and state["y"] is not None:
-            point = plot.world_to_pixel(map_name, (state["x"], state["y"]), version=version)
-            lower = plot.is_lower_level(map_name, state["z"] or 0, version=version)
+            point = world_to_pixel(map_name, (state["x"], state["y"]), version=version)
+            lower = is_lower_level(map_name, state["z"] or 0, version=version)
             if state["health"] > 0:
                 last_alive[key] = (point, lower)
         else:
             continue
-        if all(math.isfinite(v) and 0 <= v <= plot.RADAR_SIZE for v in point):
+        if all(math.isfinite(v) and 0 <= v <= RADAR_SIZE for v in point):
             state["point"], state["lower"] = point, lower
             positions[lower].append(point)
     if not positions:
@@ -163,7 +169,7 @@ def _draw_contact(
             line = zip(a["point"], b["point"], strict=True)
             ax.plot(*line, lw=1, color=_TEXT, alpha=0.85, zorder=8)
         else:
-            ax.scatter(*b["point"], s=160, facecolors="none", edgecolors=plot._FIRE_COLOR, zorder=8)
+            ax.scatter(*b["point"], s=160, facecolors="none", edgecolors=_FIRE_COLOR, zorder=8)
 
 
 def _draw_players(
@@ -178,7 +184,7 @@ def _draw_players(
     for i, (player_id, name, side) in enumerate(players):
         row = state.get(player_id, {})
         side = row.get("side") or side
-        color = plot.CT_COLOR if side == "counter-terrorist" else plot.T_COLOR
+        color = CT_COLOR if side == "counter-terrorist" else T_COLOR
         if active_ids is not None and player_id not in active_ids:
             color = _MUTED
         hp = row.get("health")
@@ -195,8 +201,8 @@ def _draw_players(
             panel.hlines(bar_y, 0, max(0, min(100, hp)) / 100, color=color, linewidth=2)
         if "point" in row:
             ax = axes[row["lower"]]
-            marker = plot.Player(x=row["x"], y=row["y"], hp=hp, yaw=row["yaw"], color=color)
-            plot._draw_player(ax, *row["point"], marker, 1)
+            marker = Player(x=row["x"], y=row["y"], hp=hp, yaw=row["yaw"], color=color)
+            _draw_player(ax, *row["point"], marker, 1)
             label = ax.annotate(
                 name,
                 row["point"],
@@ -218,15 +224,29 @@ def _draw_players(
             occupied.append(bounds)
 
 
-def render(
+def encounter_gif(
     demo: Demo,
     encounter_id: int,
-    path: str | Path | None,
+    path: str | Path | None = None,
     *,
-    encounters: tuple[pl.DataFrame, pl.DataFrame] | None,
-    speed: float,
-    version: int | None,
+    encounters: tuple[pl.DataFrame, pl.DataFrame] | None = None,
+    speed: float = 0.25,
+    version: int | None = None,
 ) -> Path:
+    """Save a radar replay of one encounter and return its path.
+
+    Args:
+        demo: The source Demo, including all parts for a multipart match.
+        encounter_id: ID in the encounter table.
+        path: Destination. Defaults to ``encounter-<id>.gif`` in the working directory.
+        encounters: The two tables from a previous ``demo.encounters(...)`` call on
+            this demo. Omit to run the default encounter search.
+        speed: Playback speed relative to the demo. Defaults to quarter speed.
+        version: Optional awpy-data release for the radar and its coordinates.
+
+    The clip includes up to half a second of lead-in, participant health, and
+    recorded damage and deaths. The timeline marks the selected encounter.
+    """
     if type(encounter_id) is not int or encounter_id < 1:
         raise ValueError("encounter_id must be a positive integer")
     if not math.isfinite(speed) or speed <= 0:
@@ -289,8 +309,8 @@ def render(
     axes = {}
     for index, lower in enumerate(levels):
         ax = fig.add_axes((0.018 + index * 0.59 / len(levels), 0.12, 0.58 / len(levels), 0.71))
-        plot.radar(map_name, version=version, lower=lower, ax=ax)
-        ax.images[0].set_extent((0, plot.RADAR_SIZE, plot.RADAR_SIZE, 0))
+        radar(map_name, version=version, lower=lower, ax=ax)
+        ax.images[0].set_extent((0, RADAR_SIZE, RADAR_SIZE, 0))
         ax.set_facecolor(_BG)
         xs, ys = zip(*positions[lower], strict=True)
         box = ax.get_position(original=True)
@@ -302,7 +322,7 @@ def render(
         ax.set_ylim(cy + height / 2, cy - height / 2)
         if len(levels) == 1:
             inset = fig.add_axes((0.915, 0.10, 0.065, 0.13))
-            inset.imshow(ax.images[0].get_array(), extent=(0, plot.RADAR_SIZE, plot.RADAR_SIZE, 0))
+            inset.imshow(ax.images[0].get_array(), extent=(0, RADAR_SIZE, RADAR_SIZE, 0))
             inset.add_patch(
                 Rectangle(
                     (cx - width / 2, cy - height / 2),
@@ -325,8 +345,8 @@ def render(
         color=_MUTED,
     )
     fig.text(0.018, 0.855, f"Encounter {encounter_id}", fontsize=23, weight="bold", color=_TEXT)
-    fig.text(0.645, 0.110, "CT", color=plot.CT_COLOR, weight="bold", fontsize=9)
-    fig.text(0.685, 0.110, "T", color=plot.T_COLOR, weight="bold", fontsize=9)
+    fig.text(0.645, 0.110, "CT", color=CT_COLOR, weight="bold", fontsize=9)
+    fig.text(0.685, 0.110, "T", color=T_COLOR, weight="bold", fontsize=9)
     clock = fig.text(0.98, 0.91, "", ha="right", fontsize=10, color=_MUTED)
     panel = fig.add_axes((0.635, 0.145, 0.34, 0.67))
     panel.set(xlim=(0, 1), ylim=(0, 1))
@@ -365,10 +385,10 @@ def render(
         _draw_players(panel, axes, players, state, set(group["members"]) if group else None)
         for fire in fires:
             if fire["start_tick"] <= tick <= fire["end_tick"]:
-                lower = plot.is_lower_level(map_name, fire["z"], version=version)
+                lower = is_lower_level(map_name, fire["z"], version=version)
                 if lower in axes:
-                    point = plot.world_to_pixel(map_name, (fire["x"], fire["y"]), version=version)
-                    axes[lower].scatter(*point, marker="^", s=50, color=plot._FIRE_COLOR, zorder=9)
+                    point = world_to_pixel(map_name, (fire["x"], fire["y"]), version=version)
+                    axes[lower].scatter(*point, marker="^", s=50, color=_FIRE_COLOR, zorder=9)
         _draw_contact(
             panel,
             axes,

@@ -9,7 +9,11 @@ fig, ax = plot.heatmap(demo.header["map_name"], deaths, method="kde")
 fig.savefig("deaths.png")
 ```
 
-Use `awpy.plot` to draw demo data on radar images.
+Use `awpy.plot` to draw demo data on radar images. For a direct import, use
+`from awpy.plot.encounters import encounter_gif`.
+The other plotting modules are `maps`, `players`, `frames`, `navigation`,
+`heatmaps`, and `win_prob`. To find fights in a demo, use `awpy.encounters.find`.
+
 Install the plotting dependencies:
 
 ```sh

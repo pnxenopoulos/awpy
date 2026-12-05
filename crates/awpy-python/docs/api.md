@@ -123,6 +123,25 @@ extra — `pip install 'awpy[plot]'`. See {doc}`plot`.
 .. automodule:: awpy.plot
    :members:
    :undoc-members:
+
+.. autodata:: awpy.plot.RADAR_SIZE
+
+   Side length of an awpy-data radar, in pixels.
+
+.. autodata:: awpy.plot.CT_COLOR
+.. autodata:: awpy.plot.T_COLOR
+.. autodata:: awpy.plot.NEUTRAL_COLOR
+
+   Default player marker colors depend on the player's side.
+
+.. autodata:: awpy.plot.NAV_COLOR
+.. autodata:: awpy.plot.NAV_HIGHLIGHT_COLOR
+.. autodata:: awpy.plot.CONTESTED_COLOR
+
+.. autodata:: awpy.plot.SMOKE_RADIUS
+.. autodata:: awpy.plot.FIRE_RADIUS
+
+   Smoke and fire radii are measured in world units.
 ```
 
 <a id="awpydata"></a>

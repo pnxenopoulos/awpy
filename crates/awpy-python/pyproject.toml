@@ -62,6 +62,7 @@ build-backend = "maturin"
 features = ["pyo3/extension-module"]
 module-name = "awpy._awpy"
 python-source = "python"
+exclude = ["**/__pycache__/**"]
 
 [tool.ruff]
 line-length = 100

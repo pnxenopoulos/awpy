@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Organize `awpy.plot` into modules by plot type. Existing plotting functions
+  are also available at their original import paths.
+
 - Add `plot.encounter_gif(demo, encounter_id)` to save a slow-motion radar replay
   with participant health, recorded contacts, and encounter timing.
 
