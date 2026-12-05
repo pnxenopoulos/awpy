@@ -179,6 +179,36 @@ Altitude determines each player's panel.
 
 ## Create CS2 replay GIFs with Awpy
 
+### Replay an encounter by ID
+
+`plot.encounter_gif(demo, encounter_id)` writes `encounter-<id>.gif` in the
+working directory and returns its `Path`. Each replay shows the participants
+on a cropped radar, their health, and recorded hits and deaths. The cursor
+marks the current tick. The highlighted section starts at the encounter's
+first tick, after up to half a second of lead-in from the same live round.
+
+```python
+from awpy import Demo, plot
+
+demo = Demo("furia-vs-betboom-m2-mirage.dem")
+path = plot.encounter_gif(demo, 233)
+```
+
+Encounter IDs belong to a particular search. For custom searches or several
+clips from the same demo, pass the original pair of tables:
+
+```python
+tables = demo.encounters(max_gap_seconds=0.75)
+encounter_id = tables[0]["encounter_id"][0]
+path = plot.encounter_gif(demo, encounter_id, "fight.gif", encounters=tables, speed=0.5)
+```
+
+The default speed is 0.25×. Multipart IDs select the corresponding recording
+automatically. On maps with two levels, separate radars show the floors occupied
+by the participants. See {doc}`datasets` for the encounter search and table columns.
+
+### Animate a sequence of player states
+
 Render a sequence of frames to an animated GIF — each entry is a list of
 players, or a dict of `frame` keyword arguments:
 

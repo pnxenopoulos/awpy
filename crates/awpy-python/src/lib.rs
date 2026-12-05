@@ -707,10 +707,13 @@ impl Demo {
         aim_tolerance_degrees: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
+        let options = PyDict::new(py);
+        options.set_item("max_gap_seconds", max_gap_seconds)?;
+        options.set_item("aim_tolerance_degrees", aim_tolerance_degrees)?;
         Ok(py
-            .import("awpy._encounters")?
-            .getattr("find_encounters")?
-            .call1((slf, max_gap_seconds, aim_tolerance_degrees))?
+            .import("awpy.encounters")?
+            .getattr("find")?
+            .call((slf,), Some(&options))?
             .unbind())
     }
 
@@ -3532,7 +3535,7 @@ fn _awpy(m: &Bound<'_, PyModule>) -> PyResult<()> {
             )
         })
         .map(|info| info.name);
-    m.add("_FIREARMS", PyTuple::new(m.py(), guns.collect::<Vec<_>>())?)?;
+    m.add("WEAPONS", PyTuple::new(m.py(), guns.collect::<Vec<_>>())?)?;
     m.add_class::<Demo>()?;
     m.add_class::<Events>()?;
     m.add_class::<VisibilityChecker>()?;

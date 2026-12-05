@@ -82,8 +82,9 @@ demo.rounds.group_by("winner_side").len()
 
 ## Find encounters
 
-`Demo.encounters()` returns two Polars DataFrames. Join them on `encounter_id`,
-which starts at 1 and is unique within the returned pair of tables.
+`awpy.encounters.find(demo)` and `demo.encounters()` run the same search.
+Both return two Polars DataFrames. Join them on `encounter_id`, which starts
+at 1 and is unique within the returned pair of tables.
 
 ```python
 import polars as pl

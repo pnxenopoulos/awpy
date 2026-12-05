@@ -12,7 +12,8 @@ from typing import Any, TypedDict
 import polars as pl
 
 Point = tuple[float, float, float]
-_FIREARMS: tuple[str, ...]
+#: Short names of the primary and secondary firearms.
+WEAPONS: tuple[str, ...]
 # Points for the batch visibility queries: an ``(N, 3)`` array (NumPy or any
 # other buffer of float32/float64 values) or a sequence of points.
 Points = Sequence[Point] | Any

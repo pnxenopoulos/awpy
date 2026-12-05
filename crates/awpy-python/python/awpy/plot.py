@@ -21,6 +21,7 @@ import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import polars as pl
@@ -69,6 +70,7 @@ __all__ = [
     "SMOKE_RADIUS",
     "T_COLOR",
     "Player",
+    "encounter_gif",
     "frame",
     "frame_levels",
     "gif",
@@ -1433,6 +1435,34 @@ def heatmap_levels(
 
 
 # --- animation -------------------------------------------------------------------
+
+
+def encounter_gif(
+    demo: Demo,
+    encounter_id: int,
+    path: str | Path | None = None,
+    *,
+    encounters: tuple[pl.DataFrame, pl.DataFrame] | None = None,
+    speed: float = 0.25,
+    version: int | None = None,
+) -> Path:
+    """Save a radar replay of one encounter and return its path.
+
+    Args:
+        demo: The source Demo, including all parts for a multipart match.
+        encounter_id: ID in the encounter table.
+        path: Destination. Defaults to ``encounter-<id>.gif`` in the working directory.
+        encounters: The two tables from a previous ``demo.encounters(...)`` call on
+            this demo. Omit to run the default encounter search.
+        speed: Playback speed relative to the demo. Defaults to quarter speed.
+        version: Optional awpy-data release for the radar and its coordinates.
+
+    The clip includes up to half a second of lead-in, participant health, and
+    recorded damage and deaths. The timeline marks the selected encounter.
+    """
+    from awpy._encounter_gif import render
+
+    return render(demo, encounter_id, path, encounters=encounters, speed=speed, version=version)
 
 
 def gif(

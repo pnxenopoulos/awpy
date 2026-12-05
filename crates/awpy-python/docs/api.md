@@ -67,6 +67,15 @@ A map's navigation mesh: the walkable areas and the graph connecting them. See
    :special-members: __len__
 ```
 
+## Find encounters
+
+`awpy.encounters.find(demo)` accepts the same options as `demo.encounters()`.
+See {doc}`datasets` for the encounter and participant columns.
+
+```{eval-rst}
+.. autofunction:: awpy.encounters.find
+```
+
 <a id="awpymap_control"></a>
 <a id="awpy-map-control"></a>
 
@@ -147,6 +156,12 @@ Use `demo.events.names` for the events in a specific demo.
 .. autodata:: awpy.schema.GAME_EVENTS
    :no-value:
 ```
+
+## Look up firearm names
+
+`from awpy import WEAPONS` gives the tuple of short names for primary and
+secondary firearms, such as `ak47` and `glock`. To check a shot event's
+weapon, use `weapon.removeprefix("weapon_") in WEAPONS`.
 
 <a id="exceptions"></a>
 

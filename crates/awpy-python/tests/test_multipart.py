@@ -6,7 +6,7 @@ from weakref import ref
 
 import polars as pl
 import pytest
-from awpy import Demo, _awpy
+from awpy import Demo, _awpy, encounters
 from polars.testing import assert_frame_equal
 
 
@@ -197,3 +197,14 @@ def test_map_control_excludes_other_parts_occluders(multipart_control: SimpleNam
         (group["part"].to_list(), fires["part"].to_list())
         for group, fires in multipart_control.calls
     ] == [([0], [0]), ([1], [1])]
+
+
+def test_multipart_encounters_match_each_recording(multipart: Demo) -> None:
+    fights, players = multipart.encounters(max_gap_seconds=0.75)
+    offset = 0
+    for index, part in enumerate(multipart.parts):
+        single, participants = encounters.find(part, max_gap_seconds=0.75)
+        for combined, local in ((fights, single), (players, participants)):
+            actual = combined.filter(pl.col("part") == index).drop("part")
+            assert_frame_equal(actual, local.with_columns(pl.col("encounter_id") + offset))
+        offset += single.height
