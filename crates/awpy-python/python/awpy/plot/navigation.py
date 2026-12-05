@@ -12,8 +12,10 @@ from matplotlib.patches import Patch, Polygon
 
 from awpy.map_control import LINE_OF_SIGHT_METHODS, MapControlParams, map_control_at
 
+from . import maps
 from .frames import _FIRE_COLOR, _SMOKE_COLOR, _draw_area
-from .maps import RADAR_SIZE, _pixel_radius, has_lower_level, is_lower_level, radar, world_to_pixel
+from .maps import RADAR_SIZE as RADAR_SIZE
+from .maps import has_lower_level, is_lower_level, radar, world_to_pixel
 from .players import CT_COLOR, T_COLOR, Player, _draw_player
 
 if TYPE_CHECKING:
@@ -238,19 +240,18 @@ def map_control(
         alpha=alpha,
     )
 
+    markers = maps._MarkerProjection(map_name, lower, version)
     if occluders:
         # Smokes shape both line-of-sight models; molotovs shape reachability.
         line_of_sight = method in LINE_OF_SIGHT_METHODS
         source = demo.smokes if line_of_sight else demo.fires
         color = _SMOKE_COLOR if line_of_sight else _FIRE_COLOR
         world_r = params.smoke_radius if line_of_sight else params.fire_radius
-        radius_px = _pixel_radius(map_name, world_r, version=version)
+        radius_px = maps._pixel_radius(map_name, world_r, version=version)
         active = source.filter((pl.col("start_tick") <= tick) & (pl.col("end_tick") >= tick))
         for x, y, z in zip(active["x"], active["y"], active["z"], strict=True):
-            if is_lower_level(map_name, z, version=version) != lower:
-                continue
-            px, py = world_to_pixel(map_name, (x, y), version=version)
-            if 0 <= px <= RADAR_SIZE and 0 <= py <= RADAR_SIZE:
+            if marker := markers.project((x, y, z)):
+                px, py, _ = marker
                 _draw_area(ax, px, py, radius_px, color, 0.5, zorder=6)
 
     if players:
@@ -258,10 +259,8 @@ def map_control(
             if row["x"] is None:
                 continue
             z = row["z"] or 0.0
-            if is_lower_level(map_name, z, version=version) != lower:
-                continue
-            px, py = world_to_pixel(map_name, (row["x"], row["y"]), version=version)
-            if 0 <= px <= RADAR_SIZE and 0 <= py <= RADAR_SIZE:
+            if marker := markers.project((row["x"], row["y"], z)):
+                px, py, _ = marker
                 # Carry everything the snapshot knows, so a player here reads the
                 # same as one drawn by `frame` — armor included. `label` is left
                 # off deliberately: ten names over shaded areas is unreadable.

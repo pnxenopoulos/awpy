@@ -4,15 +4,11 @@ use anyhow::Result;
 use colored::Colorize;
 
 pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
-    let parser = super::open_demo(file)?;
-    let damages = parser.damages()?;
+    let damages = super::open_demo(file)?.damages()?;
+    super::print_rows(&damages, limit, json, "damage events", print_table)
+}
 
-    let shown = super::limited(&damages, limit);
-
-    if json {
-        return super::print_json(&shown);
-    }
-
+fn print_table(shown: &[awpy::Damage]) {
     println!(
         "{:<8} {:<18} {:<18} {:<14} {:<6} {:<9} {}",
         "Tick".bold(),
@@ -38,7 +34,4 @@ pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
             d.health_post,
         );
     }
-
-    super::print_total("damage events", damages.len(), shown.len());
-    Ok(())
 }

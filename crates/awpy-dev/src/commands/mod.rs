@@ -53,6 +53,22 @@ fn limited<T>(rows: &[T], limit: Option<usize>) -> &[T] {
     &rows[..limit.unwrap_or(rows.len()).min(rows.len())]
 }
 
+fn print_rows<T: serde::Serialize>(
+    rows: &[T],
+    limit: Option<usize>,
+    json: bool,
+    label: &str,
+    print_table: impl FnOnce(&[T]),
+) -> anyhow::Result<()> {
+    let shown = limited(rows, limit);
+    if json {
+        return print_json(shown);
+    }
+    print_table(shown);
+    print_total(label, rows.len(), shown.len());
+    Ok(())
+}
+
 fn print_total(label: &str, total: usize, shown: usize) {
     print!("\n{total} {label} total");
     if shown < total {

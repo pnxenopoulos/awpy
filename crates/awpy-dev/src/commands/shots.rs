@@ -4,15 +4,11 @@ use anyhow::Result;
 use colored::Colorize;
 
 pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
-    let parser = super::open_demo(file)?;
-    let shots = parser.shots()?;
+    let shots = super::open_demo(file)?.shots()?;
+    super::print_rows(&shots, limit, json, "shots", print_table)
+}
 
-    let shown = super::limited(&shots, limit);
-
-    if json {
-        return super::print_json(&shown);
-    }
-
+fn print_table(shown: &[awpy::Shot]) {
     println!(
         "{:<8} {:<16} {:<20} {:<7} {:<6} {}",
         "Tick".bold(),
@@ -38,6 +34,4 @@ pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
             s.inaccuracy.unwrap_or(0.0),
         );
     }
-    super::print_total("shots", shots.len(), shown.len());
-    Ok(())
 }

@@ -10,7 +10,8 @@ from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
 
-from .maps import RADAR_SIZE, _level_panels, _pixel_radius, is_lower_level, radar, world_to_pixel
+from .maps import RADAR_SIZE, _level_panels, _MarkerProjection, _pixel_radius, radar, world_to_pixel
+from .maps import is_lower_level as is_lower_level
 from .players import _HIGHLIGHT_BORDER_WIDTH, Player, _draw_player
 
 __all__ = ["FIRE_RADIUS", "SMOKE_RADIUS", "frame", "frame_levels", "gif"]
@@ -156,28 +157,7 @@ def frame(
     """
     fig, ax = radar(map_name, version=version, lower=lower, ax=ax)
 
-    def _level_alpha(z: float) -> float:
-        """Select marker opacity for the current radar level.
-
-        Args:
-            z: World altitude in Hammer units.
-
-        Returns:
-            Full opacity on this level, or the configured off-level opacity.
-        """
-        return 1.0 if is_lower_level(map_name, z, version=version) == lower else off_level_alpha
-
-    def _in_bounds(px: float, py: float) -> bool:
-        """Check whether a radar point is inside the image.
-
-        Args:
-            px: Radar pixel X coordinate.
-            py: Radar pixel Y coordinate.
-
-        Returns:
-            Whether both coordinates are within the radar bounds.
-        """
-        return 0 <= px <= RADAR_SIZE and 0 <= py <= RADAR_SIZE
+    markers = _MarkerProjection(map_name, lower, version, off_level_alpha)
 
     # Area effects sit under the players; fires under smokes (smoke smothers fire).
     for source, color, world_r, zorder, base_alpha in (
@@ -188,11 +168,8 @@ def frame(
             continue
         radius = _pixel_radius(map_name, world_r, version=version)
         for pos in source:
-            alpha = _level_alpha(pos[2] if len(pos) > 2 else 0.0)
-            if alpha <= 0:
-                continue
-            px, py = world_to_pixel(map_name, pos, version=version)
-            if _in_bounds(px, py):
+            if marker := markers.project(pos):
+                px, py, alpha = marker
                 _draw_area(ax, px, py, radius, color, base_alpha * alpha, zorder)
 
     if grenades is not None:
@@ -201,23 +178,17 @@ def frame(
             if spec is None:
                 continue
             pos, color = spec
-            alpha = _level_alpha(pos[2] if len(pos) > 2 else 0.0)
-            if alpha <= 0:
-                continue
-            px, py = world_to_pixel(map_name, pos, version=version)
-            if _in_bounds(px, py):
+            if marker := markers.project(pos):
+                px, py, alpha = marker
                 _draw_grenade(ax, px, py, color, alpha)
 
     for player in players:
-        alpha = _level_alpha(player.z)
-        if alpha <= 0:
-            continue
-        px, py = world_to_pixel(map_name, (player.x, player.y), version=version)
-        if _in_bounds(px, py):
+        if marker := markers.project((player.x, player.y, player.z)):
+            px, py, alpha = marker
             _draw_player(ax, px, py, player, alpha)
 
     if bomb is not None:
-        alpha = _level_alpha(bomb[2] if len(bomb) > 2 else 0.0)
+        alpha = markers.opacity(bomb)
         if alpha > 0:
             px, py = world_to_pixel(map_name, bomb, version=version)
             # A planted bomb gets a green border on its diamond (in place of the

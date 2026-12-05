@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import matplotlib.image as mpimg
@@ -116,6 +117,30 @@ def has_lower_level(map_name: str, *, version: int | None = None) -> bool:
     """
     sections = _meta(map_name, version).get("verticalsections") or {}
     return "lower" in sections
+
+
+@dataclass(frozen=True)
+class _MarkerProjection:
+    """Project world markers onto one level of a map's radar."""
+
+    map_name: str
+    lower: bool
+    version: int | None
+    off_level_alpha: float = 0.0
+
+    def opacity(self, point: Sequence[float]) -> float:
+        z = point[2] if len(point) > 2 else 0.0
+        on_level = is_lower_level(self.map_name, z, version=self.version) == self.lower
+        return 1.0 if on_level else self.off_level_alpha
+
+    def project(self, point: Sequence[float]) -> tuple[float, float, float] | None:
+        alpha = self.opacity(point)
+        if alpha <= 0:
+            return None
+        px, py = world_to_pixel(self.map_name, point, version=self.version)
+        if 0 <= px <= RADAR_SIZE and 0 <= py <= RADAR_SIZE:
+            return px, py, alpha
+        return None
 
 
 def _split_by_level(

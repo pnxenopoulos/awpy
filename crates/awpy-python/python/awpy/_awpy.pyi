@@ -1,7 +1,6 @@
 """Types and summaries for the compiled extension.
 
-Keep these summaries consistent with ``crates/awpy-python/src/lib.rs``.
-Rust docstrings supply ``help()`` for the public native classes.
+The extension reuses these docstrings for its native classes and methods.
 """
 
 from collections.abc import Iterator, Sequence
