@@ -691,6 +691,29 @@ impl Demo {
         })
     }
 
+    /// Find fixed groups of opponents engaged in combat during live rounds.
+    ///
+    /// Args:
+    ///     max_gap_seconds: Maximum time between contacts to keep a pair engaged.
+    ///     aim_tolerance_degrees: If supplied, include missed firearm shots with one
+    ///         plausible enemy within this angle and a clear map sightline.
+    ///
+    /// Returns:
+    ///     Two Polars DataFrames: encounters and encounter_players, joined by encounter_id.
+    #[pyo3(signature = (*, max_gap_seconds=1.0, aim_tolerance_degrees=None))]
+    fn encounters(
+        slf: PyRef<'_, Self>,
+        max_gap_seconds: f64,
+        aim_tolerance_degrees: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        Ok(py
+            .import("awpy._encounters")?
+            .getattr("find_encounters")?
+            .call1((slf, max_gap_seconds, aim_tolerance_degrees))?
+            .unbind())
+    }
+
     /// Read cached CS2 kills and resolved participants.
     ///
     /// Returns:
@@ -3500,6 +3523,16 @@ mod tests {
 
 #[pymodule]
 fn _awpy(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let guns = awpy::weapons::weapon_classes()
+        .filter_map(awpy::weapon_info)
+        .filter(|info| {
+            matches!(
+                info.slot,
+                awpy::WeaponSlot::Primary | awpy::WeaponSlot::Secondary
+            )
+        })
+        .map(|info| info.name);
+    m.add("_FIREARMS", PyTuple::new(m.py(), guns.collect::<Vec<_>>())?)?;
     m.add_class::<Demo>()?;
     m.add_class::<Events>()?;
     m.add_class::<VisibilityChecker>()?;

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add `Demo.encounters()` to find fights with fixed participants and return encounter
+  and player tables. Missed shots can be included using an optional aim-angle check.
+
 ## 3.3.1
 
 - Keep completed rounds when a match backup is restored. Replace the discarded

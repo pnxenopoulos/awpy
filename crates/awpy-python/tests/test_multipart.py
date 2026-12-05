@@ -10,14 +10,6 @@ from awpy import Demo, _awpy
 from polars.testing import assert_frame_equal
 
 
-@pytest.fixture
-def source_file(tmp_path: Path) -> Path:
-    """A valid empty header is sufficient for checks that must not decode."""
-    path = tmp_path / "single.dem"
-    path.write_bytes(b"PBDEMS2\0" + bytes(8))
-    return path
-
-
 def test_demo_is_the_native_class() -> None:
     assert Demo is _awpy.Demo
 
@@ -66,16 +58,6 @@ def test_invalid_part_indices_are_rejected_before_decoding(source_file: Path, pa
 def test_unknown_load_datasets_fail_before_decoding(source_file: Path) -> None:
     with pytest.raises(ValueError, match="unknown dataset"):
         Demo(source_file).load("kills", "missing")
-
-
-@pytest.fixture(scope="module")
-def multipart() -> Demo:
-    """Use the local Overpass pair without downloading or reopening it per test."""
-    root = Path(__file__).resolve().parents[3]
-    paths = [root / f"apeks-vs-gamerlegion-m2-overpass-p{i}.dem" for i in (1, 2)]
-    if not all(path.is_file() for path in paths):
-        pytest.skip("local Overpass multipart recordings are unavailable")
-    return Demo([str(paths[0]), paths[1]])
 
 
 def test_mixed_path_sequences_keep_the_supplied_order(multipart: Demo) -> None:

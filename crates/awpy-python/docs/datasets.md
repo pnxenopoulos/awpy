@@ -80,6 +80,59 @@ Round events are not required. Overtime rounds are included.
 demo.rounds.group_by("winner_side").len()
 ```
 
+## Find encounters
+
+`Demo.encounters()` returns two Polars DataFrames. Join them on `encounter_id`,
+which starts at 1 and is unique within the returned pair of tables.
+
+```python
+import polars as pl
+from awpy import Demo
+
+demo = Demo("match.dem")
+encounters, encounter_players = demo.encounters(max_gap_seconds=1.0)
+nonlethal_groups = encounters.filter((pl.col("n_players") > 2) & (pl.col("kills") == 0))
+participants = encounter_players.join(nonlethal_groups, on="encounter_id", how="semi")
+```
+
+Each opposing pair stays engaged for up to `max_gap_seconds` after recorded
+enemy damage or a kill (default 1 second, rounded to the nearest
+tick). A gap of zero groups only contacts on the same tick. The detector groups
+players connected by these contacts. It applies all contacts on a tick together.
+When C starts fighting B during an A–B exchange, subsequent evidence belongs
+to a new A–B–C encounter. Independent fights can overlap. A player's death
+closes their encounter after recording that tick. A living target can take
+part without firing. Searches use completed rounds from freeze end through
+the deciding tick. Melee and utility damage can establish a fight while both
+players are alive. Team damage and lingering damage from a dead thrower do
+not establish contacts.
+
+To include attempts where every bullet misses, pass e.g.
+`demo.encounters(aim_tolerance_degrees=3.0)`. The angle must be greater than
+zero and at most 90 degrees. On a fire tick with no confirmed
+firearm hit by that shooter, Awpy checks living enemies against the shooter's
+aim. Exactly one enemy's estimated eye position must be within the specified
+angle and have a clear line through static map geometry. This mode needs the
+map's collision mesh. Smoke, recoil, spread, and player intent can affect the
+estimate. The default uses recorded contacts only.
+
+| Encounters column | Meaning |
+| --- | --- |
+| `encounter_id`, `round_num` | Encounter key and match round. |
+| `start_tick`, `end_tick` | Inclusive first and last observed contact in this group, including a participant's closing death. The inactivity allowance does not extend these bounds. |
+| `n_players`, `kills`, `inferred_shots` | Fixed participant count, confirmed enemy kills, and shots assigned to a target by the optional aim check. |
+| `end_reason` | `death`, `membership_change`, `inactivity` (a contact expired), or `round_end`. |
+
+| Encounter players column | Meaning |
+| --- | --- |
+| `encounter_id`, `steamid` | One row per participant. Steam IDs are UInt64. |
+| `shots_fired`, `damage_dealt`, `damage_taken`, `kills`, `died` | All firearm shots by that player in the inclusive interval, enemy HP damage capped at remaining health, enemy kills, and whether they died. Shot counts can include shots at other targets. |
+| `snapshot_tick`, `name`, `side` | Player state sampled one tick before the encounter begins. State columns are null when that sample is unavailable. |
+| `health_before`, `armor_before`, `primary_weapon_before`, `active_weapon_before`, `equipment_value_before`, `x_before`, `y_before`, `z_before` | Starting health, armor, loadout, equipment value, and world position. |
+
+For multipart demos both tables include a zero-based `part`. Ticks are local
+to that recording. Encounters never span recordings or rounds.
+
 <a id="kills"></a>
 
 ## Read Awpy kills data

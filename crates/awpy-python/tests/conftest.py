@@ -16,6 +16,24 @@ FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture
+def source_file(tmp_path: Path) -> Path:
+    """A valid empty header is sufficient for checks that must not decode."""
+    path = tmp_path / "single.dem"
+    path.write_bytes(b"PBDEMS2\0" + bytes(8))
+    return path
+
+
+@pytest.fixture(scope="module")
+def multipart() -> Demo:
+    """Use the local Overpass pair without downloading or reopening it per test."""
+    root = Path(__file__).resolve().parents[3]
+    paths = [root / f"apeks-vs-gamerlegion-m2-overpass-p{i}.dem" for i in (1, 2)]
+    if not all(path.is_file() for path in paths):
+        pytest.skip("local Overpass multipart recordings are unavailable")
+    return Demo([str(paths[0]), paths[1]])
+
+
+@pytest.fixture
 def asset_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Use an empty local asset cache for this test."""
     monkeypatch.setattr(data, "AWPY_DATA_DIR", tmp_path)

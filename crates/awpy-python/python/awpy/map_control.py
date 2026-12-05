@@ -424,7 +424,7 @@ def map_control_at(
     nav = _nav(name, version)
     vis = _visibility(name, version) if method in LINE_OF_SIGHT_METHODS else None
 
-    snap = demo.snapshots(ticks=tick, **({"part": part} if part is not None else {}))
+    snap = demo.snapshots(ticks=tick, part=part)
     group = snap.filter(pl.col("tick") == tick) if "tick" in snap.columns else snap
     smokes, fires = _occluders(demo, method)
     if "part" in snap.columns:
