@@ -195,6 +195,7 @@ Dataset properties return cached DataFrames. Use `demo.load("kills", "damages", 
 | `chat` | Recorded chat messages and channels. |
 | `convars` | Server console variables (`mp_maxrounds`, ...) as a `dict[str, str]`. |
 | `snapshots(*, ticks / every / seconds / events / start_tick / end_tick)` | Per-player game state (position, eye angles, health, armor, economy, and loadout) at a tick, a list of ticks, a contiguous range, or sampled across the match by a stride and/or event ticks. |
+| [`encounters()`](crates/awpy-python/docs/datasets.md#find-encounters) | Two tables of fights and their participants, including nonlethal engagements and players who took no shots. |
 
 For events without a dedicated dataset, the `demo.events` mapping returns any game event as a DataFrame, and `ticks(props)` returns one row per player per tick for any networked properties.
 

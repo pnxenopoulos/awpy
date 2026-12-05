@@ -1,7 +1,6 @@
 """Types and summaries for the compiled extension.
 
-Keep these summaries consistent with ``crates/awpy-python/src/lib.rs``.
-Rust docstrings supply ``help()`` for the public native classes.
+The extension reuses these docstrings for its native classes and methods.
 """
 
 from collections.abc import Iterator, Sequence
@@ -12,6 +11,8 @@ from typing import Any, TypedDict
 import polars as pl
 
 Point = tuple[float, float, float]
+#: Short names of the primary and secondary firearms.
+WEAPONS: tuple[str, ...]
 # Points for the batch visibility queries: an ``(N, 3)`` array (NumPy or any
 # other buffer of float32/float64 values) or a sequence of points.
 Points = Sequence[Point] | Any
@@ -287,6 +288,11 @@ class Demo:
             and serial together. Pawn fields and names can decode in parallel; other controller
             fields and all-entity queries use serial decoding. Results are not cached.
         """
+
+    def encounters(
+        self, *, max_gap_seconds: float = 1.0, aim_tolerance_degrees: float | None = None
+    ) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """Find fixed-participant fights. Return encounters and their player rows."""
 
     def snapshots(
         self,

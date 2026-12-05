@@ -188,12 +188,12 @@ def _players_at(
 
 
 def _active(
-    events: pl.DataFrame, tick: int, radius: float, z_offset: float = 0.0
+    events: pl.DataFrame | None, tick: int, radius: float, z_offset: float = 0.0
 ) -> list[tuple[float, float, float, float]]:
     """Read smoke or fire spheres active at one tick.
 
     Args:
-        events: Smoke or fire interval rows.
+        events: Smoke or fire intervals, or ``None`` when the method uses the other effect.
         tick: Local demo tick.
         radius: Sphere radius in Hammer units.
         z_offset: Height to add to the recorded origin.
@@ -201,7 +201,7 @@ def _active(
     Returns:
         ``(x, y, z, radius)`` tuples for inclusive active intervals.
     """
-    if events.is_empty():
+    if events is None or events.is_empty():
         return []
     live = events.filter((pl.col("start_tick") <= tick) & (pl.col("end_tick") >= tick))
     return [
@@ -210,7 +210,7 @@ def _active(
     ]
 
 
-def _occluders(demo: Demo, method: Method) -> tuple[pl.DataFrame, pl.DataFrame]:
+def _occluders(demo: Demo, method: Method) -> tuple[pl.DataFrame | None, pl.DataFrame | None]:
     """Load the projectile inputs needed by one map-control model.
 
     Args:
@@ -218,13 +218,20 @@ def _occluders(demo: Demo, method: Method) -> tuple[pl.DataFrame, pl.DataFrame]:
         method: Map-control method.
 
     Returns:
-        Smoke and fire DataFrames; the unused input is empty.
+        Smoke and fire intervals. Only the input used by the method is populated.
     """
     if method in LINE_OF_SIGHT_METHODS:
         demo.load("smokes")
-        return demo.smokes, pl.DataFrame()
+        return demo.smokes, None
     demo.load("fires")
-    return pl.DataFrame(), demo.fires
+    return None, demo.fires
+
+
+def _in_part(events: pl.DataFrame | None, part: int | None) -> pl.DataFrame | None:
+    """Select the effect intervals from one recording in a multipart demo."""
+    if events is not None and "part" in events.columns:
+        return events.filter(pl.col("part") == part)
+    return events
 
 
 def _compute_at(
@@ -234,8 +241,8 @@ def _compute_at(
     method: Method,
     nav: NavMesh,
     vis: VisibilityChecker | None,
-    smokes: pl.DataFrame,
-    fires: pl.DataFrame,
+    smokes: pl.DataFrame | None,
+    fires: pl.DataFrame | None,
     params: MapControlParams,
     detail: bool,
 ) -> dict[str, Any]:
@@ -247,33 +254,21 @@ def _compute_at(
         method: Map-control method.
         nav: The map navigation mesh.
         vis: Collision checker for sight models, or ``None``.
-        smokes: Recorded smoke intervals.
-        fires: Recorded fire intervals.
+        smokes: Smoke intervals for sight models.
+        fires: Fire intervals for reachability.
         params: Model settings.
         detail: Include per-area arrays as well as summary fractions.
 
     Returns:
         Native summary values and optional per-area arrays.
     """
-    players = _players_at(group, params.flash_threshold)
-    if method in LINE_OF_SIGHT_METHODS:
-        # Smokes cut rays, so they apply to both line-of-sight models.
-        occluders = _active(smokes, tick, params.smoke_radius, params.smoke_height)
-        return compute_map_control(
-            nav,
-            players,
-            visibility=vis,
-            method=method,
-            smokes=occluders,
-            detail=detail,
-            **params._core_kwargs(),
-        )
-    occluders = _active(fires, tick, params.fire_radius)
     return compute_map_control(
         nav,
-        players,
-        method="reachability",
-        fires=occluders,
+        _players_at(group, params.flash_threshold),
+        visibility=vis,
+        method=method if method in LINE_OF_SIGHT_METHODS else "reachability",
+        smokes=_active(smokes, tick, params.smoke_radius, params.smoke_height),
+        fires=_active(fires, tick, params.fire_radius),
         detail=detail,
         **params._core_kwargs(),
     )
@@ -351,18 +346,14 @@ def map_control(
     for coordinate, group in snaps.sort(keys).group_by(keys, maintain_order=True):
         tick = coordinate[-1]
         source = coordinate[0] if len(coordinate) == 2 else None
-        part_smokes = (
-            smokes.filter(pl.col("part") == source) if "part" in smokes.columns else smokes
-        )
-        part_fires = fires.filter(pl.col("part") == source) if "part" in fires.columns else fires
         summary = _compute_at(
             int(tick),
             group,
             method=method,
             nav=nav,
             vis=vis,
-            smokes=part_smokes,
-            fires=part_fires,
+            smokes=_in_part(smokes, source),
+            fires=_in_part(fires, source),
             params=params,
             detail=False,
         )
@@ -424,12 +415,11 @@ def map_control_at(
     nav = _nav(name, version)
     vis = _visibility(name, version) if method in LINE_OF_SIGHT_METHODS else None
 
-    snap = demo.snapshots(ticks=tick, **({"part": part} if part is not None else {}))
+    snap = demo.snapshots(ticks=tick, part=part)
     group = snap.filter(pl.col("tick") == tick) if "tick" in snap.columns else snap
     smokes, fires = _occluders(demo, method)
     if "part" in snap.columns:
-        smokes = smokes.filter(pl.col("part") == part) if "part" in smokes.columns else smokes
-        fires = fires.filter(pl.col("part") == part) if "part" in fires.columns else fires
+        smokes, fires = _in_part(smokes, part), _in_part(fires, part)
     detail = _compute_at(
         tick,
         group,

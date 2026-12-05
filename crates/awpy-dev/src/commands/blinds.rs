@@ -4,15 +4,11 @@ use anyhow::Result;
 use colored::Colorize;
 
 pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
-    let parser = super::open_demo(file)?;
-    let blinds = parser.blinds()?;
+    let blinds = super::open_demo(file)?.blinds()?;
+    super::print_rows(&blinds, limit, json, "blinds", print_table)
+}
 
-    let shown = super::limited(&blinds, limit);
-
-    if json {
-        return super::print_json(&shown);
-    }
-
+fn print_table(shown: &[awpy::Blind]) {
     println!(
         "{:<8} {:<16} {:<16} {:<18} {}",
         "Tick".bold(),
@@ -32,6 +28,4 @@ pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
             b.duration,
         );
     }
-    super::print_total("blinds", blinds.len(), shown.len());
-    Ok(())
 }
