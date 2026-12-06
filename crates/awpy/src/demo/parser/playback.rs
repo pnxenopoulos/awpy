@@ -107,6 +107,25 @@ impl Parser {
         Ok(())
     }
 
+    /// Collect one class in tick order, skipping other updates by their wire lengths.
+    pub(crate) fn collect_class<T: Default>(
+        &self,
+        class: &str,
+        observe: impl Fn(&mut T, &Context),
+    ) -> Result<T> {
+        let classes = HashSet::from([class]);
+        let collect = |use_update_lengths| -> Result<T> {
+            let mut session = self.session()?;
+            session.adapter_mut().use_update_lengths = use_update_lengths;
+            let mut state = T::default();
+            session.run_to_end_filtered(&classes, |ctx| observe(&mut state, ctx))?;
+            Ok(state)
+        };
+        // Missing lengths are handled per packet. If a length table is malformed,
+        // retry from signon with a fresh collector and the ordinary field decoder.
+        collect(true).or_else(|_| collect(false))
+    }
+
     /// Parse entities and game events in one filtered pass.
     pub fn run_to_end_with_events_filtered<F>(
         &self,

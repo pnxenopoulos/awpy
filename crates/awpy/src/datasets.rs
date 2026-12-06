@@ -1689,22 +1689,21 @@ impl Parser {
     /// tick, and `start_tick` / `freeze_end_tick` from the surrounding
     /// `m_bFreezePeriod` transitions. Warmup freeze periods are ignored.
     ///
-    /// This performs a full entity decode (filtered to the game-rules entity),
-    /// so it is slower than [`Parser::events`].
+    /// Playback follows the game-rules entity continuously, including across
+    /// full packets and server round restores.
     pub fn rounds(&self) -> Result<Vec<Round>> {
-        let filter: HashSet<&str> = HashSet::from([GAME_RULES_CLASS]);
-        let mut tracker = RoundTracker::default();
-        self.run_to_end_filtered(&filter, |ctx| tracker.observe(ctx))?;
-        // Knife rounds need only the (cheap) `player_death` event stream.
-        if !tracker.rounds.is_empty() {
+        let mut rounds = self
+            .collect_class(GAME_RULES_CLASS, RoundTracker::observe)?
+            .rounds;
+        if !rounds.is_empty() {
             let deaths = self
                 .events_ref()?
                 .iter()
                 .filter(|e| e.name == "player_death");
             let kills = deaths.map(|e| (e.tick, Keys(&e.keys).get("weapon").unwrap_or_default()));
-            mark_knife_rounds(&mut tracker.rounds, kills);
+            mark_knife_rounds(&mut rounds, kills);
         }
-        Ok(tracker.rounds)
+        Ok(rounds)
     }
 
     /// Whether the first and last recorded game states are outside live play.
