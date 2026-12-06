@@ -1,6 +1,6 @@
 [project]
 name = "awpy"
-description = "Awpy is a Counter-Strike 2 demo parser with a Rust backend."
+description = "Parse Counter-Strike 2 (CS2) demo files into Polars DataFrames for round results, player positions, and match statistics."
 requires-python = ">=3.11"
 license = "MIT"
 readme = "README.md"
@@ -29,6 +29,7 @@ plot = ["matplotlib>=3.8"]
 win-prob = ["structured-data-models==0.2.1", "torch>=2.7,<3"]
 
 [project.urls]
+Documentation = "https://awpy.readthedocs.io/"
 Homepage = "https://github.com/pnxenopoulos/awpy"
 Repository = "https://github.com/pnxenopoulos/awpy"
 Issues = "https://github.com/pnxenopoulos/awpy/issues"

@@ -75,17 +75,12 @@ enum MetadataValue {
     Descriptor(i32, EventDescriptor),
 }
 
-pub(super) type KeyframeMetadata =
-    std::collections::BTreeMap<usize, (pbdems2::entity::StringTableContainer, f32)>;
-
 #[derive(Default)]
 pub(super) struct Cs2Adapter {
     packet_body: Vec<u8>,
     descriptors: HashMap<i32, EventDescriptor>,
     pub(super) tick_events: Vec<GameEvent>,
     pub(super) metadata_only: bool,
-    pub(super) audit: Option<Box<super::restart::Audit>>,
-    pub(super) keyframes: Option<(HashSet<usize>, KeyframeMetadata)>,
     pub(super) use_update_lengths: bool,
     pub(super) metadata_updates: Vec<MetadataUpdate>,
     pub(super) class_schema_changed: bool,
@@ -146,20 +141,8 @@ impl DemoAdapter for Cs2Adapter {
                 )?;
             }
             demo_command::FULL_PACKET => {
-                if let Some((offsets, frames)) = &mut self.keyframes
-                    && offsets.contains(&frame.offset())
-                {
-                    let state = context.state();
-                    frames.insert(
-                        frame.offset(),
-                        (state.string_tables().clone(), state.tick_interval()),
-                    );
-                }
                 let command = CDemoFullPacket::decode(body)?;
                 if let Some(tables) = command.string_table {
-                    if let Some(audit) = &mut self.audit {
-                        audit.metadata_changed(frame.offset());
-                    }
                     context.apply_full_string_tables(tables.tables.into_iter().map(|table| {
                         let entries = table
                             .items
@@ -184,15 +167,16 @@ impl DemoAdapter for Cs2Adapter {
 }
 
 impl CheckpointAdapter for Cs2Adapter {
-    type Checkpoint = HashMap<i32, EventDescriptor>;
+    type Checkpoint = (HashMap<i32, EventDescriptor>, bool);
 
     fn checkpoint(&self) -> Self::Checkpoint {
-        self.descriptors.clone()
+        (self.descriptors.clone(), self.use_update_lengths)
     }
 
     fn from_checkpoint(checkpoint: &Self::Checkpoint) -> Self {
         Self {
-            descriptors: checkpoint.clone(),
+            descriptors: checkpoint.0.clone(),
+            use_update_lengths: checkpoint.1,
             ..Self::default()
         }
     }
@@ -291,7 +275,7 @@ impl Cs2Adapter {
         tick: i32,
         context: &mut CommandContext<'_, '_>,
     ) -> Result<()> {
-        for (ordinal, message) in context.packet_messages(data).enumerate() {
+        for message in context.packet_messages(data) {
             let message = message?;
             let message_type = message.message_type();
             let is_entity_message = matches!(
@@ -311,24 +295,8 @@ impl Cs2Adapter {
                 continue;
             }
 
-            if let Some(audit) = &mut self.audit {
-                match message_type {
-                    svc::CREATE_STRING_TABLE | svc::UPDATE_STRING_TABLE | svc::SERVER_INFO => {
-                        audit.metadata_changed(self.command_offset);
-                    }
-                    svc::PACKET_ENTITIES
-                        if audit.entity_read((self.command_offset, ordinal), context.state()) =>
-                    {
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-
-            // Metadata preparation skips entity payloads entirely: it does not
-            // decode or allocate field values for a serial preparation pass.
-            if (self.metadata_only || self.keyframes.is_some())
-                && message_type == svc::PACKET_ENTITIES
+            if message_type == svc::PACKET_ENTITIES
+                && (self.metadata_only || context.skip_entity_payload())
             {
                 continue;
             }

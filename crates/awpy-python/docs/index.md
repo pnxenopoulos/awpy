@@ -1,18 +1,24 @@
-# Awpy
+---
+description: Read CS2 .dem replays with Awpy in Python or Rust. Explore round results, player statistics, and positions, or plot the action on a radar map.
+---
+
+# Awpy — Counter-Strike 2 demo parser
+
+Awpy turns a Counter-Strike 2 (CS2) `.dem` replay into round results, match
+events, and player positions. Its Rust parser powers the Python API and the
+`awpy` command. In Python, you can query rounds, kills, and player snapshots
+as Polars DataFrames.
+
+Start with {doc}`a CS2 replay from Mirage <getting-started>` to see the first two
+kills, or look up the {doc}`columns in each dataset <datasets>`.
 
 ```python
 from awpy import Demo
 
 demo = Demo("match.dem")
-demo.load("kills", "damages", "shots")
-print(demo.header["map_name"])
+print(demo.rounds.select("round_num", "winner_side", "reason_name"))
 print(demo.stats.select("name", "kills", "deaths", "assists", "adr", "kast"))
-print(demo.snapshots(seconds=1.0))
 ```
-
-Awpy parses [Counter-Strike 2](https://www.counter-strike.net/cs2) demo files in Rust. Its Python API returns typed [Polars](https://pola.rs) DataFrames.
-Use Polars for filters, joins, and Apache Parquet output.
-Use matplotlib for radar plots and replay animations.
 
 <a id="why-awpy"></a>
 
@@ -31,8 +37,6 @@ Use matplotlib for radar plots and replay animations.
 Awpy requires Python 3.11 or later and Polars 2.x.
 
 Install with `uv add awpy` or `pip install awpy`. See {doc}`getting-started` and {doc}`examples`. Report problems in [GitHub issues](https://github.com/pnxenopoulos/awpy/issues).
-
-
 
 <a id="useful-links"></a>
 

@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 
@@ -90,7 +91,8 @@ html_extra_path = ["llms.txt"]
 html_favicon = "_static/favicon.ico"
 html_logo = "_static/logo.svg"
 html_css_files = ["custom.css"]
-html_title = "Awpy"
+html_title = "Awpy — Counter-Strike 2 demo parser"
+html_baseurl = os.environ.get("READTHEDOCS_CANONICAL_URL", "")
 
 html_theme_options = {
     "color_mode": "dark",

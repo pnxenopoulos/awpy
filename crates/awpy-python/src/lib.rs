@@ -2479,7 +2479,8 @@ fn player_tick_parts(parser: &Parser, props: &[String]) -> Result<Vec<TickSegmen
             } else {
                 runtime_keys.get_or_insert_with(|| PlayerTickKeys::resolve(ctx, props))
             };
-            part.players.visit(ctx, k, &mut part.rows);
+            part.players
+                .visit(ctx.tick(), ctx.entities(), k, &mut part.rows);
         })?;
         Ok(part)
     };
@@ -2488,30 +2489,13 @@ fn player_tick_parts(parser: &Parser, props: &[String]) -> Result<Vec<TickSegmen
         .iter()
         .any(|p| matches!(p, ResolvedProp::Field { ctrl: Some(_), .. }));
     let parts = if let Some(properties) = selection.as_ref().filter(|_| controller) {
-        let attempted = parser.collect_player_restarts(
+        parser.collect_player_snapshots(
             &filter,
             properties,
             || PlayerPart::new(props.len()),
-            |part, ctx, (start, end)| {
-                if end != i32::MAX && ctx.tick() >= end {
-                    if ctx.tick() == end {
-                        part.next = Some((end, ctx.entities().clone()));
-                    }
-                } else {
-                    if start.is_some() && part.first.is_none() {
-                        part.first = Some((ctx.tick(), ctx.entities().clone()));
-                    }
-                    part.players.visit(ctx, &keys, &mut part.rows);
-                }
-            },
-        );
-        match attempted {
-            Ok(Some(parts)) if PlayerPart::continuous(&parts) => parts,
-            incomplete => {
-                drop(incomplete);
-                vec![run(None)?]
-            }
-        }
+            |part, tick, entities| part.players.visit(tick, entities, &keys, &mut part.rows),
+            PlayerPart::continuous,
+        )?
     } else {
         parser.map_segments(selection.is_some(), run)?
     };
@@ -2544,8 +2528,6 @@ impl TickSegment {
 struct PlayerPart {
     rows: TickSegment,
     players: TickPlayers,
-    first: Option<(i32, EntityContainer)>,
-    next: Option<(i32, EntityContainer)>,
 }
 
 impl PlayerPart {
@@ -2553,29 +2535,20 @@ impl PlayerPart {
         Self {
             rows: TickSegment::new(num_props),
             players: TickPlayers::default(),
-            first: None,
-            next: None,
         }
     }
 
-    /// Start with the signon worker. If both sides of each overlapping tick
-    /// have identical projected entities, the next worker receives the same
-    /// future deltas from that point. A missing local link can still depend on
-    /// any earlier segment, so validate those reads against the cumulative map.
+    /// Validate each worker's inferred controller links against earlier workers.
     fn continuous(parts: &[Self]) -> bool {
         let mut links = FxHashMap::default();
         parts.windows(2).all(|pair| {
             let (left, right) = (&pair[0], &pair[1]);
             links.extend(left.players.pawn_to_ctrl.iter().map(|(&p, &c)| (p, c)));
-            left.next
-                .as_ref()
-                .zip(right.first.as_ref())
-                .is_some_and(|((a, warm), (b, cold))| a == b && warm.same_replay_entities(cold))
-                && right.players.missing_links.iter().all(|(pawn, inferred)| {
-                    links
-                        .get(pawn)
-                        .is_none_or(|prior| Some(prior) == inferred.as_ref())
-                })
+            right.players.missing_links.iter().all(|(pawn, inferred)| {
+                links
+                    .get(pawn)
+                    .is_none_or(|prior| Some(prior) == inferred.as_ref())
+            })
         })
     }
 }
@@ -2589,8 +2562,13 @@ struct TickPlayers {
 }
 
 impl TickPlayers {
-    fn visit(&mut self, ctx: &Context, k: &PlayerTickKeys, seg: &mut TickSegment) {
-        let entities = ctx.entities();
+    fn visit(
+        &mut self,
+        tick: i32,
+        entities: &EntityContainer,
+        k: &PlayerTickKeys,
+        seg: &mut TickSegment,
+    ) {
         let slots = self.pawn_slots.get_or_insert_with(|| {
             entities
                 .iter()
@@ -2615,7 +2593,7 @@ impl TickPlayers {
             let pawn_id = pawn.id();
             let controller = tick_controller(
                 pawn,
-                ctx.entities(),
+                entities,
                 k.controller,
                 k.original_controller,
                 &mut self.pawn_to_ctrl,
@@ -2623,7 +2601,7 @@ impl TickPlayers {
                     self.missing_links.entry(pawn_id).or_insert(id);
                 },
             );
-            seg.ticks.push(i64::from(ctx.tick()));
+            seg.ticks.push(i64::from(tick));
             seg.pawn_ids.push(pawn_id);
             if let Some(sid) = controller
                 .and_then(|c| read_field(c, k.steamid))
@@ -3032,14 +3010,7 @@ mod tests {
     }
 
     fn adjacent_parts() -> [PlayerPart; 2] {
-        let [mut left, mut right] = [(); 2].map(|_| PlayerPart::new(0));
-        let mut entities = EntityContainer::new();
-        entities
-            .insert(identity_entity(1, 0, PLAYER_CLASSES[1]))
-            .unwrap();
-        left.next = Some((10, entities.clone()));
-        right.first = Some((10, entities));
-        [left, right]
+        [(); 2].map(|_| PlayerPart::new(0))
     }
 
     #[test]
@@ -3059,17 +3030,9 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_controller_rejects_the_restart() {
-        let mut parts = adjacent_parts();
-        parts[1].first = Some((10, EntityContainer::new()));
-        assert!(!PlayerPart::continuous(&parts));
-    }
-
-    #[test]
     fn a_sticky_link_from_an_earlier_segment_rejects_a_conflicting_original() {
-        let [mut left, mut middle] = adjacent_parts();
+        let [mut left, middle] = adjacent_parts();
         let [_, mut right] = adjacent_parts();
-        middle.next = middle.first.clone();
         let pawn = EntityId::new(8, 1);
         left.players.pawn_to_ctrl.insert(pawn, EntityId::new(2, 1));
         right

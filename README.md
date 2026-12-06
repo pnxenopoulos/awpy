@@ -1,6 +1,6 @@
 <div align="center">
 
-# Awpy
+# Awpy — Counter-Strike 2 demo parser
 
 <p>
   <a href="https://discord.gg/W34XjsSs2H"><img src="https://img.shields.io/discord/868146581419999232?color=5865F2&label=Discord&logo=discord&logoColor=white&style=for-the-badge" alt="Awpy Discord"></a>
@@ -17,19 +17,20 @@
 
 </div>
 
+Awpy reads Counter-Strike 2 (CS2) replay files (`.dem`) in Python and Rust.
+Use it to find who killed whom, trace player positions by tick, or build a
+round-by-round scoreboard. The Python API returns Polars DataFrames that you can
+export to Parquet or convert to pandas.
+
+[Parse a CS2 demo in Python](https://awpy.readthedocs.io/en/latest/getting-started.html)
+
 ```python
 from awpy import Demo
 
 demo = Demo("match.dem")
-demo.load("kills", "damages", "shots")
-print(demo.header["map_name"])
+print(demo.rounds.select("round_num", "winner_side", "reason_name"))
 print(demo.stats.select("name", "kills", "deaths", "assists", "adr", "kast"))
-print(demo.snapshots(seconds=1.0))
 ```
-
-Awpy parses [Counter-Strike 2](https://www.counter-strike.net/cs2) demo files in Rust. Its Python API returns typed [Polars](https://pola.rs) DataFrames.
-Use Polars to filter and join results, write Apache Parquet files, or convert
-tables to pandas. Use the plotting extra to draw CS2 data with matplotlib.
 
 Awpy and the Deadlock parser [Boon](https://github.com/pnxenopoulos/boon) use the shared [pbdems2](https://github.com/pnxenopoulos/pbdems2) core. Awpy adds CS2 protobufs, field decoders, and name tables. See the [PBDEMS2 format guide](https://docs.rs/pbdems2/latest/pbdems2/guide/index.html) for the shared format.
 
@@ -102,7 +103,7 @@ awpy = "3.3"
 
 ## Parse CS2 demos with Awpy
 
-Use the Python example above to read a scoreboard and sample player state.
+The Python example above reads round winners and the player scoreboard.
 See the [getting started guide](https://awpy.readthedocs.io/en/latest/getting-started.html)
 for installation, Polars queries, and map assets.
 

@@ -310,47 +310,9 @@ impl Parser {
             })
             .transpose()?;
         if let Some(offset) = start {
-            let mut metadata = self
-                .keyframe_metadata
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !metadata.contains_key(&offset) {
-                // Capture just the requested restarts. Subsequent projections on
-                // this recording reuse the same pre-command metadata.
-                let plan = self.prepared()?.segment_plan(segment_budget());
-                let offsets = plan
-                    .iter()
-                    .filter_map(|s| s.start_offset())
-                    .chain([offset])
-                    .filter(|o| !metadata.contains_key(o))
-                    .collect::<HashSet<_>>();
-                let end = self
-                    .prepared()?
-                    .index()
-                    .full_packets()
-                    .iter()
-                    .filter(|p| offsets.contains(&p.offset()))
-                    .map(|p| p.tick())
-                    .max()
-                    .unwrap_or(0);
-                let mut scan = self.session()?;
-                scan.adapter_mut().keyframes = Some((offsets, Default::default()));
-                scan.decode_segment_with_adapter(
-                    None,
-                    end.saturating_add(1),
-                    &HashSet::new(),
-                    |_, adapter| {
-                        metadata.append(&mut adapter.keyframes.as_mut().unwrap().1);
-                    },
-                )?;
-            }
-            let (tables, interval) =
-                metadata
-                    .get(&offset)
-                    .ok_or_else(|| crate::error::Error::Parse {
-                        context: format!("missing metadata for full packet at offset {offset}"),
-                    })?;
-            session.restore_keyframe_metadata(tables.clone(), *interval)?;
+            let plan = self.prepared()?.segment_plan(segment_budget());
+            session
+                .restore_cached_keyframe(offset, plan.iter().filter_map(|s| s.start_offset()))?;
         }
         session.adapter_mut().use_update_lengths = true;
         session.decode_segment(start, end, classes, on_tick)?;
@@ -368,45 +330,38 @@ impl Parser {
         new_part: impl Fn() -> T + Sync,
         collect: impl Fn(&mut T, &Context, Segment) + Sync,
     ) -> Result<Option<Vec<T>>> {
-        use super::super::restart::Audit;
-        let parts = self.map_segments(true, |segment| {
-            let (start, end) = segment.unwrap_or((None, i32::MAX));
-            let mut session = self.session_with_properties(Some(properties))?;
-            session.adapter_mut().use_update_lengths = true;
-            if start.is_some() || end != i32::MAX {
-                let ids = classes
-                    .iter()
-                    .filter_map(|name| session.state().class_info().id_of(name))
-                    .collect();
-                session.adapter_mut().audit = Some(Box::new(Audit::record(ids)));
-            }
-            let mut part = new_part();
-            let (_, adapter) = session.try_decode_segment_parts(
-                start.map(|offset| offset + HEADER_SIZE),
-                end.saturating_add(1),
-                classes,
-                |state, _| {
-                    collect(&mut part, state, (start, end));
-                    Ok(())
-                },
-            )?;
-            Ok((part, adapter.audit.map(|audit| audit.into_trace())))
-        })?;
-        let (parts, traces): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
-        if parts.len() > 1 {
-            let (offsets, audit) = Audit::verifier(traces.into_iter().flatten());
-            let mut session = self.session()?;
-            session.adapter_mut().audit = Some(Box::new(audit));
-            if !session
-                .inspect_commands(&offsets)?
-                .audit
-                .unwrap()
-                .verified()
-            {
-                return Ok(None);
-            }
-        }
-        Ok(Some(parts))
+        let mut session = self.session_with_properties(Some(properties))?;
+        session.adapter_mut().use_update_lengths = true;
+        session.try_audited_segments(
+            segment_budget(),
+            classes,
+            new_part,
+            |rows, state, segment| {
+                collect(
+                    rows,
+                    state,
+                    (
+                        segment.start_offset().map(|o| o - HEADER_SIZE),
+                        segment.end_tick(),
+                    ),
+                );
+            },
+        )
+    }
+
+    /// Collect projected player snapshots, checking decoder state and player-specific
+    /// continuity at keyframes. A failed check reruns the collection from signon.
+    pub fn collect_player_snapshots<T: Send>(
+        &self,
+        classes: &HashSet<&str>,
+        properties: &PropertyFilter,
+        new: impl Fn() -> T + Sync,
+        visit: impl Fn(&mut T, i32, &crate::entity::EntityContainer) + Sync,
+        continuous: impl Fn(&[T]) -> bool,
+    ) -> Result<Vec<T>> {
+        let mut session = self.session_with_properties(Some(properties))?;
+        session.adapter_mut().use_update_lengths = true;
+        session.collect_entity_snapshots(segment_budget(), classes, new, visit, continuous)
     }
 
     /// Run `f` across keyframe segments on scoped threads and return the
@@ -425,22 +380,15 @@ impl Parser {
         if budget <= 1 {
             return Ok(vec![f(None)?]);
         }
-        let plan = self.prepared()?.segment_plan(budget);
-        let f = &f;
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = plan
-                .iter()
-                .map(|segment| {
-                    let start = segment.start_offset().map(|offset| offset - HEADER_SIZE);
-                    let end_tick = segment.end_tick();
-                    scope.spawn(move || f(Some((start, end_tick))))
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("segment worker panicked"))
-                .collect()
-        })
+        self.prepared()?
+            .map_segments(budget, |s| {
+                f(Some((
+                    s.start_offset().map(|o| o - HEADER_SIZE),
+                    s.end_tick(),
+                )))
+            })
+            .into_iter()
+            .collect()
     }
 }
 
@@ -545,7 +493,14 @@ mod tests {
             &mut bytes,
             EDemoCommands::DemClassInfo as i32,
             -1,
-            &CDemoClassInfo::default().encode_to_vec(),
+            &CDemoClassInfo {
+                classes: vec![awpy_proto::proto::c_demo_class_info::ClassT {
+                    class_id: Some(12),
+                    network_name: Some("CTest".into()),
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec(),
         );
         let descriptors = CMsgSource1LegacyGameEventList {
             descriptors: vec![DescriptorT {
@@ -662,7 +617,6 @@ mod tests {
 
     #[test]
     fn sparse_verification_rejects_a_baseline_missing_after_a_cold_restart() {
-        use super::super::super::restart::Audit;
         let mut bytes = fixture(false).data().to_vec();
         bytes.truncate(bytes.len() - 3);
         // An entity message observes the baseline without changing any player
@@ -675,33 +629,19 @@ mod tests {
         );
         command(&mut bytes, dem::STOP, 32, &[]);
         let parser = Parser::from_bytes(bytes);
-        let start = parser.full_packet_offsets().unwrap()[2].0 + HEADER_SIZE;
-        let record = |offset| {
-            let mut session = parser.session().unwrap();
-            session.adapter_mut().audit = Some(Box::new(Audit::record(vec![12])));
-            let (_, adapter) = session
-                .try_decode_segment_parts(offset, i32::MAX, &HashSet::new(), |_, _| Ok(()))
-                .unwrap();
-            adapter.audit.unwrap().into_trace()
-        };
-        let verify = |traces| {
-            let (offsets, audit) = Audit::verifier(traces);
-            let mut session = parser.session().unwrap();
-            session.adapter_mut().audit = Some(Box::new(audit));
-            session
-                .inspect_commands(&offsets)
+        let collect = |workers| {
+            parser
+                .session()
                 .unwrap()
-                .audit
+                .try_audited_segments(workers, &HashSet::from(["CTest"]), || (), |_, _, _| {})
                 .unwrap()
-                .verified()
         };
-        assert!(verify(vec![record(None)]));
-        assert!(!verify(vec![record(None), record(Some(start))]));
+        assert!(collect(1).is_some());
+        assert!(collect(4).is_none());
     }
 
     #[test]
     fn sparse_verification_distinguishes_entity_reads_within_one_command() {
-        use super::super::super::restart::Audit;
         use awpy_proto::proto::CsvcMsgServerInfo;
         let mut bytes = fixture(false).data().to_vec();
         bytes.truncate(bytes.len() - 3);
@@ -710,7 +650,6 @@ mod tests {
             ..Default::default()
         }
         .encode_to_vec();
-        let at = bytes.len();
         command(
             &mut bytes,
             dem::PACKET,
@@ -723,26 +662,13 @@ mod tests {
         );
         command(&mut bytes, dem::STOP, 32, &[]);
         let parser = Parser::from_bytes(bytes);
-        let mut session = parser.session().unwrap();
-        session.adapter_mut().audit = Some(Box::new(Audit::record(Vec::new())));
-        let trace = session
-            .inspect_commands(&[at])
+        let parts = parser
+            .session()
             .unwrap()
-            .audit
+            .try_audited_segments(4, &HashSet::new(), || (), |_, _, _| {})
             .unwrap()
-            .into_trace();
-        let (offsets, audit) = Audit::verifier([trace]);
-        assert_eq!(offsets, [at]);
-        let mut session = parser.session().unwrap();
-        session.adapter_mut().audit = Some(Box::new(audit));
-        assert!(
-            session
-                .inspect_commands(&offsets)
-                .unwrap()
-                .audit
-                .unwrap()
-                .verified()
-        );
+            .unwrap();
+        assert_eq!(parts.len(), 4);
     }
 
     #[test]

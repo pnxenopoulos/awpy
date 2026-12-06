@@ -108,7 +108,6 @@ pub struct Parser {
     events_cache: LazyCache<Arc<[GameEvent]>>,
     /// Signon state is expensive to decode but immutable between parse passes.
     prepared_cache: LazyCache<PreparedPlayback<Cs2Adapter>>,
-    keyframe_metadata: std::sync::Mutex<super::adapter::KeyframeMetadata>,
     combat_bootstrap: LazyCache<playback::CombatBootstrap>,
     file_header_cache: LazyCache<CDemoFileHeader>,
     file_info_cache: LazyCache<CDemoFileInfo>,
@@ -121,7 +120,6 @@ impl Parser {
             events_cache: LazyCache::default(),
             prepared_cache: LazyCache::default(),
             combat_bootstrap: LazyCache::default(),
-            keyframe_metadata: Default::default(),
             file_header_cache: LazyCache::default(),
             file_info_cache: LazyCache::default(),
         }

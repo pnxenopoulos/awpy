@@ -10,7 +10,7 @@ Awpy does not parse the older CS:GO demo format.
 
 ## Start here
 
-- [Getting started](https://awpy.readthedocs.io/en/latest/getting-started.html): Install Awpy, parse a local demo, and query Polars results.
+- [Getting started](https://awpy.readthedocs.io/en/latest/getting-started.html): Install `awpy` and extract kills from a public CS2 `.dem` with verified example rows from B8–Vitality on Mirage.
 - [Examples](https://awpy.readthedocs.io/en/latest/examples.html): Complete scripts for scoreboards, trades, economy, GIFs, and Parquet output.
 - [Datasets](https://awpy.readthedocs.io/en/latest/datasets.html): Column schemas, loading, snapshot selectors, and multipart recordings.
 - [Round win probability](https://awpy.readthedocs.io/en/latest/win-prob.html): Download a Kumo model, score replay ticks, plot CT win probability, and calculate player WPA.

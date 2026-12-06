@@ -1710,9 +1710,9 @@ dependencies = [
 
 [[package]]
 name = "pbdems2"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2d5e6c0ae818c9c9fafa832c1511c8f9c7e111e4983de37f8713c924acf3e03"
+checksum = "0eea198fa1fe7ac7e38ed5fa4bbed877a6300be852dd102f8b8f70a1b2b69e74"
 dependencies = [
  "rustc-hash",
  "serde",
