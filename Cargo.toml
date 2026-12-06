@@ -17,7 +17,7 @@ rust-version = "1.88.0"
 [workspace.dependencies]
 awpy = { path = "crates/awpy", version = "3.3.1" }
 awpy-proto = { path = "crates/awpy-proto", version = "0.2" }
-pbdems2 = "0.4.2"
+pbdems2 = "0.4.3"
 anyhow = "1.0"
 prost = "0.14"
 serde = { version = "1.0.228", features = ["derive"] }

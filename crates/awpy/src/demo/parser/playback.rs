@@ -43,6 +43,18 @@ impl Parser {
         self.prepared()?.session(DemoParser::new(self.data())?)
     }
 
+    fn session_with_properties(
+        &self,
+        properties: Option<&PropertyFilter>,
+    ) -> Result<PlaybackSession<'_, '_, Cs2Adapter>> {
+        match properties {
+            Some(properties) => self
+                .prepared()?
+                .session_with_properties(DemoParser::new(self.data())?, properties.clone()),
+            None => self.session(),
+        }
+    }
+
     /// Parse send tables from the signon stream.
     pub fn parse_send_tables(&self) -> Result<SerializerContainer> {
         Ok(self.prepared()?.initial_state().serializers().clone())
@@ -69,6 +81,20 @@ impl Parser {
         F: FnMut(&Context),
     {
         self.session()?.run_to_end(on_tick)?;
+        Ok(())
+    }
+
+    /// Replay every entity while materializing only the selected properties.
+    pub fn run_to_end_with_properties<F>(
+        &self,
+        properties: Option<&PropertyFilter>,
+        on_tick: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Context),
+    {
+        self.session_with_properties(properties)?
+            .run_to_end(on_tick)?;
         Ok(())
     }
 
@@ -126,6 +152,17 @@ impl Parser {
             .then(|| PropertyFilter::new(prepared.initial_state().serializers(), classes)))
     }
 
+    /// Compile the fields needed by a tick query. Recordings with a later
+    /// schema change use ordinary decoding so a packed key cannot go stale.
+    pub fn tick_property_filter(
+        &self,
+        classes: Vec<(&str, Vec<String>)>,
+    ) -> Result<Option<PropertyFilter>> {
+        let prepared = self.prepared()?;
+        Ok((!prepared.index().has_schema_changes())
+            .then(|| PropertyFilter::for_query(prepared.initial_state().serializers(), classes)))
+    }
+
     /// Record metadata and combat events in source order while skipping entity payloads.
     pub(crate) fn combat_bootstrap(&self) -> Result<&CombatBootstrap> {
         self.combat_bootstrap.get_or_try_init(|| {
@@ -161,12 +198,7 @@ impl Parser {
     where
         F: FnMut(&Context, &[GameEvent]),
     {
-        let mut session = match properties {
-            Some(properties) => self
-                .prepared()?
-                .session_with_properties(DemoParser::new(self.data())?, properties.clone())?,
-            None => self.session()?,
-        };
+        let mut session = self.session_with_properties(properties)?;
         let Some((start, end_tick)) = segment else {
             session
                 .adapter_mut()
@@ -230,13 +262,151 @@ impl Parser {
     where
         F: FnMut(&Context),
     {
-        self.session()?.decode_segment(
+        self.decode_segment_with_properties(start, end_tick, class_filter, None, on_tick)
+    }
+
+    /// Decode a segment with a schema-bound property selection and class filter.
+    pub fn decode_segment_with_properties<F>(
+        &self,
+        start: Option<usize>,
+        end_tick: i32,
+        class_filter: &HashSet<&str>,
+        properties: Option<&PropertyFilter>,
+        on_tick: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Context),
+    {
+        let mut session = self.session_with_properties(properties)?;
+        session.adapter_mut().use_update_lengths = properties.is_some();
+        session.decode_segment(
             start.map(|offset| offset + HEADER_SIZE),
             end_tick,
             class_filter,
             on_tick,
         )?;
         Ok(())
+    }
+
+    /// Decode a candidate restart with the exact string tables and tick interval
+    /// preceding its full packet. The caller checks the projected entity state
+    /// against the preceding segment before accepting the rows.
+    pub fn decode_player_restart(
+        &self,
+        start: Option<usize>,
+        end: i32,
+        classes: &HashSet<&str>,
+        properties: &PropertyFilter,
+        on_tick: impl FnMut(&Context),
+    ) -> Result<()> {
+        let mut session = self.session_with_properties(Some(properties))?;
+        let start = start
+            .map(|offset| {
+                offset
+                    .checked_add(HEADER_SIZE)
+                    .ok_or_else(|| crate::error::Error::Parse {
+                        context: "keyframe offset exceeds demo address space".into(),
+                    })
+            })
+            .transpose()?;
+        if let Some(offset) = start {
+            let mut metadata = self
+                .keyframe_metadata
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !metadata.contains_key(&offset) {
+                // Capture just the requested restarts. Subsequent projections on
+                // this recording reuse the same pre-command metadata.
+                let plan = self.prepared()?.segment_plan(segment_budget());
+                let offsets = plan
+                    .iter()
+                    .filter_map(|s| s.start_offset())
+                    .chain([offset])
+                    .filter(|o| !metadata.contains_key(o))
+                    .collect::<HashSet<_>>();
+                let end = self
+                    .prepared()?
+                    .index()
+                    .full_packets()
+                    .iter()
+                    .filter(|p| offsets.contains(&p.offset()))
+                    .map(|p| p.tick())
+                    .max()
+                    .unwrap_or(0);
+                let mut scan = self.session()?;
+                scan.adapter_mut().keyframes = Some((offsets, Default::default()));
+                scan.decode_segment_with_adapter(
+                    None,
+                    end.saturating_add(1),
+                    &HashSet::new(),
+                    |_, adapter| {
+                        metadata.append(&mut adapter.keyframes.as_mut().unwrap().1);
+                    },
+                )?;
+            }
+            let (tables, interval) =
+                metadata
+                    .get(&offset)
+                    .ok_or_else(|| crate::error::Error::Parse {
+                        context: format!("missing metadata for full packet at offset {offset}"),
+                    })?;
+            session.restore_keyframe_metadata(tables.clone(), *interval)?;
+        }
+        session.adapter_mut().use_update_lengths = true;
+        session.decode_segment(start, end, classes, on_tick)?;
+        Ok(())
+    }
+
+    /// Collect projected rows with one overlapping tick per boundary. Workers
+    /// record metadata dependencies as they decode. Replay only the recorded
+    /// commands from signon and return None if any worker used different inputs.
+    /// The caller verifies the overlapping entity and consumer state.
+    pub fn collect_player_restarts<T: Send>(
+        &self,
+        classes: &HashSet<&str>,
+        properties: &PropertyFilter,
+        new_part: impl Fn() -> T + Sync,
+        collect: impl Fn(&mut T, &Context, Segment) + Sync,
+    ) -> Result<Option<Vec<T>>> {
+        use super::super::restart::Audit;
+        let parts = self.map_segments(true, |segment| {
+            let (start, end) = segment.unwrap_or((None, i32::MAX));
+            let mut session = self.session_with_properties(Some(properties))?;
+            session.adapter_mut().use_update_lengths = true;
+            if start.is_some() || end != i32::MAX {
+                let ids = classes
+                    .iter()
+                    .filter_map(|name| session.state().class_info().id_of(name))
+                    .collect();
+                session.adapter_mut().audit = Some(Box::new(Audit::record(ids)));
+            }
+            let mut part = new_part();
+            let (_, adapter) = session.try_decode_segment_parts(
+                start.map(|offset| offset + HEADER_SIZE),
+                end.saturating_add(1),
+                classes,
+                |state, _| {
+                    collect(&mut part, state, (start, end));
+                    Ok(())
+                },
+            )?;
+            Ok((part, adapter.audit.map(|audit| audit.into_trace())))
+        })?;
+        let (parts, traces): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        if parts.len() > 1 {
+            let (offsets, audit) = Audit::verifier(traces.into_iter().flatten());
+            let mut session = self.session()?;
+            session.adapter_mut().audit = Some(Box::new(audit));
+            if !session
+                .inspect_commands(&offsets)?
+                .audit
+                .unwrap()
+                .verified()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(parts))
     }
 
     /// Run `f` across keyframe segments on scoped threads and return the
@@ -316,20 +486,26 @@ mod tests {
     }
 
     fn packet(kind: u32, body: &[u8]) -> Vec<u8> {
-        // A `ubitvar` message type: a 2-bit width tag over the low nibble, then the rest.
-        let (tag, extra) = match kind {
-            0..16 => (0, 0),
-            16..256 => (16, 4),
-            256..4096 => (32, 8),
-            _ => (48, 28),
-        };
+        packet_messages(&[(kind, body)])
+    }
+
+    fn packet_messages(messages: &[(u32, &[u8])]) -> Vec<u8> {
         let mut bits = Vec::new();
-        write_bits(&mut bits, u64::from((kind & 15) | tag), 6);
-        write_bits(&mut bits, u64::from(kind >> 4), extra);
-        let mut length = Vec::new();
-        varint(body.len() as u64, &mut length);
-        for &byte in length.iter().chain(body) {
-            write_bits(&mut bits, u64::from(byte), 8);
+        for &(kind, body) in messages {
+            // A `ubitvar` message type: a 2-bit width tag over the low nibble, then the rest.
+            let (tag, extra) = match kind {
+                0..16 => (0, 0),
+                16..256 => (16, 4),
+                256..4096 => (32, 8),
+                _ => (48, 28),
+            };
+            write_bits(&mut bits, u64::from((kind & 15) | tag), 6);
+            write_bits(&mut bits, u64::from(kind >> 4), extra);
+            let mut length = Vec::new();
+            varint(body.len() as u64, &mut length);
+            for &byte in length.iter().chain(body) {
+                write_bits(&mut bits, u64::from(byte), 8);
+            }
         }
         CDemoPacket {
             data: Some(pack_bits(&bits)),
@@ -481,6 +657,114 @@ mod tests {
                 .instance_baseline(12)
                 .map(<[u8]>::to_vec);
         });
+        assert_eq!(baseline, Some(vec![171]));
+    }
+
+    #[test]
+    fn sparse_verification_rejects_a_baseline_missing_after_a_cold_restart() {
+        use super::super::super::restart::Audit;
+        let mut bytes = fixture(false).data().to_vec();
+        bytes.truncate(bytes.len() - 3);
+        // An entity message observes the baseline without changing any player
+        // rows. The late table update is visible only to the continuous worker.
+        command(
+            &mut bytes,
+            dem::PACKET,
+            31,
+            &packet(svc::PACKET_ENTITIES, &[]),
+        );
+        command(&mut bytes, dem::STOP, 32, &[]);
+        let parser = Parser::from_bytes(bytes);
+        let start = parser.full_packet_offsets().unwrap()[2].0 + HEADER_SIZE;
+        let record = |offset| {
+            let mut session = parser.session().unwrap();
+            session.adapter_mut().audit = Some(Box::new(Audit::record(vec![12])));
+            let (_, adapter) = session
+                .try_decode_segment_parts(offset, i32::MAX, &HashSet::new(), |_, _| Ok(()))
+                .unwrap();
+            adapter.audit.unwrap().into_trace()
+        };
+        let verify = |traces| {
+            let (offsets, audit) = Audit::verifier(traces);
+            let mut session = parser.session().unwrap();
+            session.adapter_mut().audit = Some(Box::new(audit));
+            session
+                .inspect_commands(&offsets)
+                .unwrap()
+                .audit
+                .unwrap()
+                .verified()
+        };
+        assert!(verify(vec![record(None)]));
+        assert!(!verify(vec![record(None), record(Some(start))]));
+    }
+
+    #[test]
+    fn sparse_verification_distinguishes_entity_reads_within_one_command() {
+        use super::super::super::restart::Audit;
+        use awpy_proto::proto::CsvcMsgServerInfo;
+        let mut bytes = fixture(false).data().to_vec();
+        bytes.truncate(bytes.len() - 3);
+        let timing = CsvcMsgServerInfo {
+            tick_interval: Some(1.0 / 128.0),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let at = bytes.len();
+        command(
+            &mut bytes,
+            dem::PACKET,
+            31,
+            &packet_messages(&[
+                (svc::PACKET_ENTITIES, &[]),
+                (svc::SERVER_INFO, &timing),
+                (svc::PACKET_ENTITIES, &[]),
+            ]),
+        );
+        command(&mut bytes, dem::STOP, 32, &[]);
+        let parser = Parser::from_bytes(bytes);
+        let mut session = parser.session().unwrap();
+        session.adapter_mut().audit = Some(Box::new(Audit::record(Vec::new())));
+        let trace = session
+            .inspect_commands(&[at])
+            .unwrap()
+            .audit
+            .unwrap()
+            .into_trace();
+        let (offsets, audit) = Audit::verifier([trace]);
+        assert_eq!(offsets, [at]);
+        let mut session = parser.session().unwrap();
+        session.adapter_mut().audit = Some(Box::new(audit));
+        assert!(
+            session
+                .inspect_commands(&offsets)
+                .unwrap()
+                .audit
+                .unwrap()
+                .verified()
+        );
+    }
+
+    #[test]
+    fn player_restarts_restore_a_baseline_created_after_signon() {
+        let parser = fixture(false);
+        let start = parser.full_packet_offsets().unwrap()[1].0;
+        let properties = parser.tick_property_filter(Vec::new()).unwrap().unwrap();
+        let mut baseline = None;
+        parser
+            .decode_player_restart(
+                Some(start),
+                i32::MAX,
+                &HashSet::new(),
+                &properties,
+                |state| {
+                    baseline = state
+                        .string_tables()
+                        .instance_baseline(12)
+                        .map(<[u8]>::to_vec);
+                },
+            )
+            .unwrap();
         assert_eq!(baseline, Some(vec![171]));
     }
 

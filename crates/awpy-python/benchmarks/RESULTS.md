@@ -181,7 +181,7 @@ Mirage at 1.571 → 1.574 s (+0.2%). No material single-core change is establish
 
 Names are read from recorded controller state at each tick. Validated original
 controller handles identify dead pawns after a cold keyframe. No final-roster
-join is used. Other controller-only properties remain serial.
+join is used. This build decoded other controller-only properties serially.
 
 Combat workers restore string-table updates and descriptors recorded after
 signon. A metadata scan skips entity payloads and retains event source order,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update to pbdems2 0.4.3 and sync the CS2 protobufs to build `2000951`.
+
 - Organize `awpy.plot` into modules by plot type. Existing plotting functions
   are also available at their original import paths.
 

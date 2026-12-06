@@ -283,10 +283,11 @@ class Demo:
 
         Notes:
             Aliases include ``X``, ``Y``, ``Z``, ``velocity_x``, ``velocity_y``, ``velocity_z``,
-            ``velocity``, ``health``, ``armor``, ``team_num``, ``name``, and ``money``. Types are
-            Int64, Float64, Boolean, or String; mixed integers and floats use Float64. Use entity ID
-            and serial together. Pawn fields and names can decode in parallel; other controller
-            fields and all-entity queries use serial decoding. Results are not cached.
+            ``velocity``, ``health``, ``armor``, ``team_num``, ``name``, ``score``, and ``money``.
+            Columns use Int64, Float64, Boolean, or String. Mixed integers and floats use Float64.
+            Use entity ID and serial together. Player queries parallelize controller fields when
+            keyframe states agree. Incomplete restarts and all-entity queries use continuous replay.
+            Results are not cached.
         """
 
     def encounters(

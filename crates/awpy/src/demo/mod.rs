@@ -8,6 +8,7 @@ mod command;
 pub mod decode;
 mod events;
 mod parser;
+mod restart;
 
 pub use command::{CmdHeader, EDemoCommands, SvcMessages, command_name, user_message_name};
 pub use decode::decode_event_payload;

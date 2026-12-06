@@ -22,8 +22,11 @@ use pyo3::types::{
     PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyMemoryView, PyString, PyTuple,
 };
 use pyo3_polars::{PyDataFrame, PySeries};
-use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, ParallelExtend, ParallelIterator,
+};
 use rayon::slice::{ParallelSlice, ParallelSliceMut};
+use rustc_hash::FxHashMap;
 use snapshot_columns::SnapshotColumns;
 
 use awpy::datasets::{
@@ -515,12 +518,21 @@ impl Demo {
             // Cache field keys by class ID. This avoids a string allocation for
             // each entity lookup.
             let mut key_cache: HashMap<i32, Vec<Option<u64>>> = HashMap::new();
+            let parser = &self.recording.parser;
+            let serializers = parser.parse_send_tables().map_err(to_py_err)?;
+            let selection = parser
+                .tick_property_filter(
+                    serializers
+                        .iter()
+                        .map(|(name, _)| (name, props.clone()))
+                        .collect(),
+                )
+                .map_err(to_py_err)?;
 
             // `players_only=False`: dump every entity separately (the merged
             // one-row-per-player path returned earlier).
-            self.recording
-                .parser
-                .run_to_end(|ctx| {
+            parser
+                .run_to_end_with_properties(selection.as_ref(), |ctx| {
                     for (_, entity) in ctx.entities().iter() {
                         if !entity.active {
                             continue;
@@ -1184,64 +1196,54 @@ impl Demo {
     /// `ticks(players_only=True)`: one row per player per tick, decoded in
     /// **parallel** across keyframe segments.
     ///
-    /// Anchors on each player pawn and folds in its controller (so a player is a
-    /// single `steamid`-keyed row, not separate pawn/controller rows), reading
-    /// each prop from whichever entity defines it. Player pawn + controller state
-    /// is fully re-keyframed at every `DEM_FullPacket`, so the demo is split at
-    /// those keyframes and the segments decoded concurrently, then stitched back
-    /// in tick order — identical to a single serial pass. Only the two player
-    /// classes are decoded.
+    /// Merge each pawn with its controller, preserving tick order across
+    /// segments. A query requiring history outside a keyframe uses one segment.
     fn ticks_by_player(&self, props: &[String]) -> PyResult<PyDataFrame> {
-        let filter: HashSet<&str> = HashSet::from(PLAYER_CLASSES);
-        let parser = &self.recording.parser;
-
-        // The original controller identifies dead pawns at a cold keyframe.
-        // Names can therefore stay parallel and are read at each tick, including
-        // name changes. Other controller-only fields retain the serial fallback
-        // until their keyframe behavior has been verified independently.
-        let needs_serial = {
-            let ctx = parser.parse_init().map_err(to_py_err)?;
-            let keys = PlayerTickKeys::resolve(&ctx, props);
-            requires_serial_controller(&keys.props, keys.name)
-        };
-        let parts = parser
-            .map_segments(!needs_serial, |segment| {
-                let (start, end_tick) = segment.unwrap_or((None, i32::MAX));
-                run_tick_segment(parser, &filter, props, start, end_tick)
-            })
-            .map_err(to_py_err)?;
+        let parts = player_tick_parts(&self.recording.parser, props).map_err(to_py_err)?;
 
         // A player's Steam id is constant for one pawn identity, so union each
         // segment's map to fill early rows before the sticky controller link
         // reappears. Including the serial prevents a reused slot from inheriting
         // another occupant's Steam id.
-        let mut identity_steamid: HashMap<EntityId, u64> = HashMap::new();
+        let mut identity_steamid: FxHashMap<EntityId, u64> = FxHashMap::default();
         for part in &parts {
             identity_steamid.extend(part.identity_steamid.iter().map(|(&k, &v)| (k, v)));
         }
 
         // Stitch the segments back together in tick order.
-        let mut ticks: Vec<i64> = Vec::new();
-        let mut steamids: Vec<Option<u64>> = Vec::new();
-        let mut col_parts: Vec<Vec<TickColumn>> = (0..props.len()).map(|_| Vec::new()).collect();
+        let workers = parts.len();
+        let rows = parts.iter().map(|part| part.ticks.len()).sum();
+        let mut ticks = Vec::with_capacity(rows);
+        let mut steamids = PrimitiveChunkedBuilder::<UInt64Type>::new("steamid".into(), rows);
+        let mut col_parts: Vec<Vec<TickColumn>> =
+            props.iter().map(|_| Vec::with_capacity(workers)).collect();
         for part in parts {
             ticks.extend(part.ticks);
-            steamids.extend(
-                part.pawn_ids
-                    .iter()
-                    .map(|i| identity_steamid.get(i).copied()),
-            );
-            for (i, c) in part.cols.into_iter().enumerate() {
-                col_parts[i].push(c);
+            for id in part.pawn_ids {
+                steamids.append_option(identity_steamid.get(&id).copied());
+            }
+            for (segments, column) in col_parts.iter_mut().zip(part.cols) {
+                segments.push(column);
             }
         }
 
-        let mut columns: Vec<Column> = vec![
+        let mut columns = vec![
             Column::new("tick".into(), ticks),
-            nullable_u64_column("steamid", steamids.into_iter()),
+            steamids.finish().into_column(),
         ];
-        for (prop, parts) in props.iter().zip(col_parts) {
-            columns.push(TickColumn::concat(parts).into_column(prop.as_str()));
+        let finish = |(name, parts): (&String, Vec<TickColumn>)| {
+            TickColumn::concat(parts).into_column(name.as_str())
+        };
+        if workers > 1 && props.len() > 1 {
+            columns.par_extend(
+                props
+                    .into_par_iter()
+                    .zip(col_parts.into_par_iter())
+                    .with_min_len(props.len().div_ceil(workers))
+                    .map(finish),
+            );
+        } else {
+            columns.extend(props.iter().zip(col_parts).map(finish));
         }
         let df = df_from_columns(columns).map_err(polars_err)?;
         Ok(PyDataFrame(df))
@@ -2325,20 +2327,25 @@ fn resolve_prop(
         "velocity" | "speed" => return ResolvedProp::VelocityMagnitude,
         _ => {}
     }
-    let path = match name {
+    let path = raw_player_path(name);
+    ResolvedProp::Field {
+        pawn: pawn_ser.and_then(|s| s.resolve_field_key(path)),
+        ctrl: ctrl_ser.and_then(|s| s.resolve_field_key(path)),
+    }
+}
+
+fn raw_player_path(name: &str) -> &str {
+    match name {
         "health" | "hp" => "m_iHealth",
         "armor" => "m_ArmorValue",
         "team" | "team_num" => "m_iTeamNum",
         "name" => "m_iszPlayerName",
         "money" => "m_pInGameMoneyServices.m_iAccount",
+        "score" => "m_iScore",
         "velocity_x" | "vx" => "m_vecVelocity.m_vecX",
         "velocity_y" | "vy" => "m_vecVelocity.m_vecY",
         "velocity_z" | "vz" => "m_vecVelocity.m_vecZ",
         other => other,
-    };
-    ResolvedProp::Field {
-        pawn: pawn_ser.and_then(|s| s.resolve_field_key(path)),
-        ctrl: ctrl_ser.and_then(|s| s.resolve_field_key(path)),
     }
 }
 
@@ -2349,7 +2356,6 @@ struct PlayerTickKeys {
     /// Pawn's `m_hController` handle and the controller's `m_steamID`.
     controller: Option<u64>,
     original_controller: Option<u64>,
-    name: Option<u64>,
     steamid: Option<u64>,
     /// Cell index and in-cell offset keys per axis, for computed position.
     cell: [Option<u64>; 3],
@@ -2359,6 +2365,32 @@ struct PlayerTickKeys {
 }
 
 impl PlayerTickKeys {
+    fn property_paths(&self, props: &[String]) -> Vec<(&'static str, Vec<String>)> {
+        let mut pawn = vec!["m_hController".into(), "m_hOriginalController".into()];
+        let mut controller = vec!["m_steamID".into()];
+        for (name, prop) in props.iter().zip(&self.props) {
+            match *prop {
+                ResolvedProp::Position(axis) => {
+                    let axis = ["X", "Y", "Z"][axis];
+                    pawn.extend(
+                        ["m_cell", "m_vec"].map(|field| format!("{ORIGIN_PATH}.{field}{axis}")),
+                    );
+                }
+                ResolvedProp::VelocityMagnitude => pawn.extend(VELOCITY_PATHS.map(str::to_owned)),
+                ResolvedProp::Field { pawn: pk, ctrl: ck } => {
+                    let path = raw_player_path(name);
+                    if pk.is_some() {
+                        pawn.push(path.to_owned());
+                    }
+                    if ck.is_some() {
+                        controller.push(path.to_owned());
+                    }
+                }
+            }
+        }
+        vec![(PLAYER_CLASSES[0], pawn), (PLAYER_CLASSES[1], controller)]
+    }
+
     fn resolve(ctx: &Context, props: &[String]) -> Self {
         let pawn_ser = ctx.serializers().get(PLAYER_CLASSES[0]);
         let ctrl_ser = ctx.serializers().get(PLAYER_CLASSES[1]);
@@ -2370,7 +2402,6 @@ impl PlayerTickKeys {
             controller: pawn_ser.and_then(|s| s.resolve_field_key("m_hController")),
             original_controller: pawn_ser
                 .and_then(|s| s.resolve_field_key("m_hOriginalController")),
-            name: ctrl_ser.and_then(|s| s.resolve_field_key("m_iszPlayerName")),
             steamid: ctrl_ser.and_then(|s| s.resolve_field_key("m_steamID")),
             cell: [axis("m_cellX"), axis("m_cellY"), axis("m_cellZ")],
             offset: [axis("m_vecX"), axis("m_vecY"), axis("m_vecZ")],
@@ -2392,26 +2423,17 @@ fn read_position(pawn: &Entity, cell_key: Option<u64>, off_key: Option<u64>) -> 
     Some(cell_to_world(cell, offset))
 }
 
-/// Keep controller-only properties serial except for the verified name field.
-fn requires_serial_controller(props: &[ResolvedProp], name: Option<u64>) -> bool {
-    props.iter().any(|prop| {
-        matches!(
-            prop,
-            ResolvedProp::Field { pawn: None, ctrl: Some(key) } if Some(*key) != name
-        )
-    })
-}
-
 /// Resolve a current or remembered controller, then the recorded original.
 /// Cache full identities so neither a reused pawn nor controller slot inherits
 /// another player's fields. The original is needed for dead pawns at keyframes.
 #[inline]
-fn tick_controller<'a>(
+fn tick_controller<'a, S: std::hash::BuildHasher>(
     pawn: &Entity,
     entities: &'a EntityContainer,
     current_key: Option<u64>,
     original_key: Option<u64>,
-    remembered: &mut HashMap<EntityId, EntityId>,
+    remembered: &mut HashMap<EntityId, EntityId, S>,
+    on_missing: impl FnOnce(Option<EntityId>),
 ) -> Option<&'a Entity> {
     let resolve = |key| {
         pawn.get_handle(key)
@@ -2431,9 +2453,69 @@ fn tick_controller<'a>(
     {
         return Some(controller);
     }
-    let controller = resolve(original_key)?;
+    let original = resolve(original_key);
+    if !remembered.contains_key(&pawn.id()) {
+        on_missing(original.map(Entity::id));
+    }
+    let controller = original?;
     remembered.insert(pawn.id(), controller.id());
     Some(controller)
+}
+
+/// Decode player rows in tick order, retrying a failed restart from signon.
+fn player_tick_parts(parser: &Parser, props: &[String]) -> Result<Vec<TickSegment>, awpy::Error> {
+    let filter: HashSet<&str> = HashSet::from(PLAYER_CLASSES);
+
+    let ctx = parser.parse_init()?;
+    let keys = PlayerTickKeys::resolve(&ctx, props);
+    let selection = parser.tick_property_filter(keys.property_paths(props))?;
+    let run = |segment: Option<awpy::demo::Segment>| {
+        let (start, end) = segment.unwrap_or((None, i32::MAX));
+        let mut part = PlayerPart::new(props.len());
+        let mut runtime_keys = None;
+        parser.decode_segment_with_properties(start, end, &filter, selection.as_ref(), |ctx| {
+            let k = if selection.is_some() {
+                &keys
+            } else {
+                runtime_keys.get_or_insert_with(|| PlayerTickKeys::resolve(ctx, props))
+            };
+            part.players.visit(ctx, k, &mut part.rows);
+        })?;
+        Ok(part)
+    };
+    let controller = keys
+        .props
+        .iter()
+        .any(|p| matches!(p, ResolvedProp::Field { ctrl: Some(_), .. }));
+    let parts = if let Some(properties) = selection.as_ref().filter(|_| controller) {
+        let attempted = parser.collect_player_restarts(
+            &filter,
+            properties,
+            || PlayerPart::new(props.len()),
+            |part, ctx, (start, end)| {
+                if end != i32::MAX && ctx.tick() >= end {
+                    if ctx.tick() == end {
+                        part.next = Some((end, ctx.entities().clone()));
+                    }
+                } else {
+                    if start.is_some() && part.first.is_none() {
+                        part.first = Some((ctx.tick(), ctx.entities().clone()));
+                    }
+                    part.players.visit(ctx, &keys, &mut part.rows);
+                }
+            },
+        );
+        match attempted {
+            Ok(Some(parts)) if PlayerPart::continuous(&parts) => parts,
+            incomplete => {
+                drop(incomplete);
+                vec![run(None)?]
+            }
+        }
+    } else {
+        parser.map_segments(selection.is_some(), run)?
+    };
+    Ok(parts.into_iter().map(|part| part.rows).collect())
 }
 
 /// One keyframe segment's accumulated tick rows, merged with its peers afterward.
@@ -2444,36 +2526,89 @@ struct TickSegment {
     /// the merge from a global identity→steamid map.
     pawn_ids: Vec<EntityId>,
     /// Steam id seen for each pawn identity anywhere in this segment.
-    identity_steamid: HashMap<EntityId, u64>,
+    identity_steamid: FxHashMap<EntityId, u64>,
     cols: Vec<TickColumn>,
 }
 
-/// Decode one keyframe segment and accumulate one row per player per tick.
-///
-/// A pawn's `m_hController` link is a sticky field CS2 does not re-send every
-/// tick, so when the live lookup misses, the last resolved controller slot is
-/// reused — keeping steamid / name / money populated. Because each segment
-/// cold-restarts at a full packet, a validated original-controller handle also
-/// supplies identity when the current link is absent (see [`Parser::decode_segment`]).
-fn run_tick_segment(
-    parser: &Parser,
-    filter: &HashSet<&str>,
-    props: &[String],
-    start: Option<usize>,
-    end_tick: i32,
-) -> Result<TickSegment, awpy::Error> {
-    let mut seg = TickSegment {
-        ticks: Vec::new(),
-        pawn_ids: Vec::new(),
-        identity_steamid: HashMap::new(),
-        cols: (0..props.len()).map(|_| TickColumn::new()).collect(),
-    };
-    let mut keys: Option<PlayerTickKeys> = None;
-    let mut pawn_to_ctrl: HashMap<EntityId, EntityId> = HashMap::new();
+impl TickSegment {
+    fn new(num_props: usize) -> Self {
+        Self {
+            ticks: Vec::new(),
+            pawn_ids: Vec::new(),
+            identity_steamid: FxHashMap::default(),
+            cols: (0..num_props).map(|_| TickColumn::new()).collect(),
+        }
+    }
+}
 
-    parser.decode_segment(start, end_tick, filter, |ctx| {
-        let k = keys.get_or_insert_with(|| PlayerTickKeys::resolve(ctx, props));
-        for (_, pawn) in ctx.entities().iter() {
+struct PlayerPart {
+    rows: TickSegment,
+    players: TickPlayers,
+    first: Option<(i32, EntityContainer)>,
+    next: Option<(i32, EntityContainer)>,
+}
+
+impl PlayerPart {
+    fn new(num_props: usize) -> Self {
+        Self {
+            rows: TickSegment::new(num_props),
+            players: TickPlayers::default(),
+            first: None,
+            next: None,
+        }
+    }
+
+    /// Start with the signon worker. If both sides of each overlapping tick
+    /// have identical projected entities, the next worker receives the same
+    /// future deltas from that point. A missing local link can still depend on
+    /// any earlier segment, so validate those reads against the cumulative map.
+    fn continuous(parts: &[Self]) -> bool {
+        let mut links = FxHashMap::default();
+        parts.windows(2).all(|pair| {
+            let (left, right) = (&pair[0], &pair[1]);
+            links.extend(left.players.pawn_to_ctrl.iter().map(|(&p, &c)| (p, c)));
+            left.next
+                .as_ref()
+                .zip(right.first.as_ref())
+                .is_some_and(|((a, warm), (b, cold))| a == b && warm.same_replay_entities(cold))
+                && right.players.missing_links.iter().all(|(pawn, inferred)| {
+                    links
+                        .get(pawn)
+                        .is_none_or(|prior| Some(prior) == inferred.as_ref())
+                })
+        })
+    }
+}
+
+#[derive(Default)]
+struct TickPlayers {
+    pawn_slots: Option<Vec<i32>>,
+    pawn_to_ctrl: FxHashMap<EntityId, EntityId>,
+    // First fallback used before this worker learned a controller for the pawn.
+    missing_links: FxHashMap<EntityId, Option<EntityId>>,
+}
+
+impl TickPlayers {
+    fn visit(&mut self, ctx: &Context, k: &PlayerTickKeys, seg: &mut TickSegment) {
+        let entities = ctx.entities();
+        let slots = self.pawn_slots.get_or_insert_with(|| {
+            entities
+                .iter()
+                .filter_map(|(i, e)| (e.class_id == k.pawn_id).then_some(i))
+                .collect()
+        });
+        for change in entities.entity_changes() {
+            if change.class_id == k.pawn_id
+                && matches!(
+                    change.kind,
+                    awpy::EntityChangeKind::Created | awpy::EntityChangeKind::Reactivated
+                )
+                && let Err(pos) = slots.binary_search(&change.index)
+            {
+                slots.insert(pos, change.index);
+            }
+        }
+        for pawn in slots.iter().filter_map(|&i| entities.get(i)) {
             if !pawn.active || pawn.class_id != k.pawn_id {
                 continue;
             }
@@ -2483,7 +2618,10 @@ fn run_tick_segment(
                 ctx.entities(),
                 k.controller,
                 k.original_controller,
-                &mut pawn_to_ctrl,
+                &mut self.pawn_to_ctrl,
+                |id| {
+                    self.missing_links.entry(pawn_id).or_insert(id);
+                },
             );
             seg.ticks.push(i64::from(ctx.tick()));
             seg.pawn_ids.push(pawn_id);
@@ -2520,9 +2658,7 @@ fn run_tick_segment(
                 }
             }
         }
-    })?;
-
-    Ok(seg)
+    }
 }
 
 /// String values stored while a tick column is built.
@@ -2895,22 +3031,52 @@ mod tests {
         FieldValue::U32(entity.serial * (awpy::ENTITY_HANDLE_INDEX_MASK + 1) + entity.index as u32)
     }
 
-    #[test]
-    fn names_allow_parallel_controller_reads() {
-        let props = [ResolvedProp::Field {
-            pawn: None,
-            ctrl: Some(7),
-        }];
-        assert!(!requires_serial_controller(&props, Some(7)));
+    fn adjacent_parts() -> [PlayerPart; 2] {
+        let [mut left, mut right] = [(); 2].map(|_| PlayerPart::new(0));
+        let mut entities = EntityContainer::new();
+        entities
+            .insert(identity_entity(1, 0, PLAYER_CLASSES[1]))
+            .unwrap();
+        left.next = Some((10, entities.clone()));
+        right.first = Some((10, entities));
+        [left, right]
     }
 
     #[test]
-    fn other_controller_fields_keep_serial_reads() {
-        let props = [ResolvedProp::Field {
-            pawn: None,
-            ctrl: Some(8),
-        }];
-        assert!(requires_serial_controller(&props, Some(7)));
+    fn matching_controller_restarts_pass_validation() {
+        assert!(PlayerPart::continuous(&adjacent_parts()));
+    }
+
+    #[test]
+    #[ignore = "requires FURIA-BetBoom Mirage in AWPY_TEST_DEMO and AWPY_TICK_SEGMENTS=4"]
+    fn score_uses_all_four_verified_mirage_segments() {
+        let path = PathBuf::from(std::env::var_os("AWPY_TEST_DEMO").unwrap());
+        let parser = Parser::from_file(&path).unwrap();
+        assert_eq!(
+            player_tick_parts(&parser, &["score".into()]).unwrap().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_missing_controller_rejects_the_restart() {
+        let mut parts = adjacent_parts();
+        parts[1].first = Some((10, EntityContainer::new()));
+        assert!(!PlayerPart::continuous(&parts));
+    }
+
+    #[test]
+    fn a_sticky_link_from_an_earlier_segment_rejects_a_conflicting_original() {
+        let [mut left, mut middle] = adjacent_parts();
+        let [_, mut right] = adjacent_parts();
+        middle.next = middle.first.clone();
+        let pawn = EntityId::new(8, 1);
+        left.players.pawn_to_ctrl.insert(pawn, EntityId::new(2, 1));
+        right
+            .players
+            .missing_links
+            .insert(pawn, Some(EntityId::new(3, 1)));
+        assert!(!PlayerPart::continuous(&[left, middle, right]));
     }
 
     #[test]
@@ -2923,7 +3089,14 @@ mod tests {
         pawn.fields.insert(1, handle(&original));
         entities.insert(current).unwrap();
         entities.insert(original).unwrap();
-        let controller = tick_controller(&pawn, &entities, Some(0), Some(1), &mut HashMap::new());
+        let controller = tick_controller(
+            &pawn,
+            &entities,
+            Some(0),
+            Some(1),
+            &mut HashMap::new(),
+            |_| {},
+        );
         assert_eq!(controller.unwrap().index, 1);
     }
 
@@ -2934,7 +3107,14 @@ mod tests {
         let mut pawn = identity_entity(2, 1, PLAYER_CLASSES[0]);
         pawn.fields.insert(1, handle(&original));
         entities.insert(original).unwrap();
-        let controller = tick_controller(&pawn, &entities, Some(0), Some(1), &mut HashMap::new());
+        let controller = tick_controller(
+            &pawn,
+            &entities,
+            Some(0),
+            Some(1),
+            &mut HashMap::new(),
+            |_| {},
+        );
         assert_eq!(controller.unwrap().id(), EntityId::new(1, 1));
     }
 
@@ -2946,7 +3126,7 @@ mod tests {
             .unwrap();
         let pawn = identity_entity(2, 1, PLAYER_CLASSES[0]);
         let mut remembered = HashMap::from([(pawn.id(), EntityId::new(1, 1))]);
-        let controller = tick_controller(&pawn, &entities, None, None, &mut remembered);
+        let controller = tick_controller(&pawn, &entities, None, None, &mut remembered, |_| {});
         assert_eq!(controller.unwrap().id(), EntityId::new(1, 1));
     }
 
@@ -2960,7 +3140,9 @@ mod tests {
             .insert(identity_entity(1, 2, PLAYER_CLASSES[1]))
             .unwrap();
         let mut remembered = HashMap::from([(pawn.id(), old.id())]);
-        assert!(tick_controller(&pawn, &entities, None, Some(1), &mut remembered).is_none());
+        assert!(
+            tick_controller(&pawn, &entities, None, Some(1), &mut remembered, |_| {}).is_none()
+        );
     }
 
     #[test]
@@ -2970,7 +3152,9 @@ mod tests {
         let mut pawn = identity_entity(2, 1, PLAYER_CLASSES[0]);
         pawn.fields.insert(1, handle(&wrong));
         entities.insert(wrong).unwrap();
-        assert!(tick_controller(&pawn, &entities, None, Some(1), &mut HashMap::new()).is_none());
+        assert!(
+            tick_controller(&pawn, &entities, None, Some(1), &mut HashMap::new(), |_| {}).is_none()
+        );
     }
 
     #[test]
@@ -2981,7 +3165,7 @@ mod tests {
             .unwrap();
         let pawn = identity_entity(2, 2, PLAYER_CLASSES[0]);
         let mut remembered = HashMap::from([(EntityId::new(2, 1), EntityId::new(1, 1))]);
-        assert!(tick_controller(&pawn, &entities, None, None, &mut remembered).is_none());
+        assert!(tick_controller(&pawn, &entities, None, None, &mut remembered, |_| {}).is_none());
     }
 
     #[test]

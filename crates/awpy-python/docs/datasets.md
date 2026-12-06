@@ -711,14 +711,19 @@ Use aliases or raw CS2 network names:
 | `armor` | `m_ArmorValue`. |
 | `team_num` | `m_iTeamNum` (2 = T, 3 = CT). |
 | `name` | `m_iszPlayerName` (from the controller). |
+| `score` | `m_iScore` (from the controller). |
 | `money` | `m_pInGameMoneyServices.m_iAccount`. |
 | `velocity_x` / `velocity_y` / `velocity_z` | Networked velocity components. Short aliases `vx` / `vy` / `vz` also work. |
 | `velocity` / `speed` | Derived three-dimensional speed. |
 | *(anything else)* | Used verbatim as a raw network field name. |
 
-Player pawn fields and names can decode in parallel. Names come from the
-controller at each tick, so name changes are retained. Other controller-only
-fields, such as `money`, use serial decoding. Raw entity queries are also serial.
+Aliases and raw controller paths can both run in parallel, including `score`
+and nested money-service fields. Adjacent workers decode the same boundary
+tick and compare the requested entity fields and pawn/controller links. As they
+decode, workers record where their class baselines or tick interval can change.
+Awpy revisits those commands and the first entity update that uses each set of
+values. If either check fails, Awpy replays the query from signon. All-entity
+queries use serial replay.
 
 Set `players_only=False` for a raw per-entity dump instead — one row per (tick,
 entity), with columns `tick`, `entity_id`, `entity_serial`,

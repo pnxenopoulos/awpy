@@ -75,12 +75,18 @@ enum MetadataValue {
     Descriptor(i32, EventDescriptor),
 }
 
+pub(super) type KeyframeMetadata =
+    std::collections::BTreeMap<usize, (pbdems2::entity::StringTableContainer, f32)>;
+
 #[derive(Default)]
 pub(super) struct Cs2Adapter {
     packet_body: Vec<u8>,
     descriptors: HashMap<i32, EventDescriptor>,
     pub(super) tick_events: Vec<GameEvent>,
     pub(super) metadata_only: bool,
+    pub(super) audit: Option<Box<super::restart::Audit>>,
+    pub(super) keyframes: Option<(HashSet<usize>, KeyframeMetadata)>,
+    pub(super) use_update_lengths: bool,
     pub(super) metadata_updates: Vec<MetadataUpdate>,
     pub(super) class_schema_changed: bool,
     metadata_seed: Option<Vec<MetadataUpdate>>,
@@ -140,8 +146,20 @@ impl DemoAdapter for Cs2Adapter {
                 )?;
             }
             demo_command::FULL_PACKET => {
+                if let Some((offsets, frames)) = &mut self.keyframes
+                    && offsets.contains(&frame.offset())
+                {
+                    let state = context.state();
+                    frames.insert(
+                        frame.offset(),
+                        (state.string_tables().clone(), state.tick_interval()),
+                    );
+                }
                 let command = CDemoFullPacket::decode(body)?;
                 if let Some(tables) = command.string_table {
+                    if let Some(audit) = &mut self.audit {
+                        audit.metadata_changed(frame.offset());
+                    }
                     context.apply_full_string_tables(tables.tables.into_iter().map(|table| {
                         let entries = table
                             .items
@@ -273,7 +291,7 @@ impl Cs2Adapter {
         tick: i32,
         context: &mut CommandContext<'_, '_>,
     ) -> Result<()> {
-        for message in context.packet_messages(data) {
+        for (ordinal, message) in context.packet_messages(data).enumerate() {
             let message = message?;
             let message_type = message.message_type();
             let is_entity_message = matches!(
@@ -293,9 +311,25 @@ impl Cs2Adapter {
                 continue;
             }
 
+            if let Some(audit) = &mut self.audit {
+                match message_type {
+                    svc::CREATE_STRING_TABLE | svc::UPDATE_STRING_TABLE | svc::SERVER_INFO => {
+                        audit.metadata_changed(self.command_offset);
+                    }
+                    svc::PACKET_ENTITIES
+                        if audit.entity_read((self.command_offset, ordinal), context.state()) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
             // Metadata preparation skips entity payloads entirely: it does not
             // decode or allocate field values for a serial preparation pass.
-            if self.metadata_only && message_type == svc::PACKET_ENTITIES {
+            if (self.metadata_only || self.keyframes.is_some())
+                && message_type == svc::PACKET_ENTITIES
+            {
                 continue;
             }
             let payload = if let Some(payload) = message.payload() {
@@ -329,11 +363,17 @@ impl Cs2Adapter {
                 }
                 svc::PACKET_ENTITIES => {
                     let message = CsvcMsgPacketEntities::decode(payload)?;
-                    context.apply_packet_entities(PacketEntities::new(
+                    let mut entities = PacketEntities::new(
                         message.updated_entries.unwrap_or_default(),
                         message.entity_data.as_deref().unwrap_or_default(),
                         message.has_pvs_vis_bits_deprecated.unwrap_or_default(),
-                    ))?;
+                    );
+                    if self.use_update_lengths {
+                        entities = entities.with_update_lengths(
+                            message.serialized_entities.as_deref().unwrap_or_default(),
+                        );
+                    }
+                    context.apply_packet_entities(entities)?;
                 }
                 ge::SOURCE1_LEGACY_GAME_EVENT_LIST => {
                     let message = CMsgSource1LegacyGameEventList::decode(payload)?;
