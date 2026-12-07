@@ -611,6 +611,12 @@ macro_rules! dataset_selection {
         impl $name {
             pub const ALL: Self = Self { $($field: true,)+ };
 
+            $(
+                fn $field() -> Self {
+                    Self { $field: true, ..Self::default() }
+                }
+            )+
+
             #[must_use]
             pub const fn union(self, other: Self) -> Self {
                 Self { $($field: self.$field || other.$field,)+ }
@@ -773,26 +779,45 @@ impl PositionKeys {
     }
 }
 
-/// Field keys on the `CCSPlayerPawn` serializer, resolved once.
-#[derive(Default)]
-struct PawnKeys {
-    position: PositionKeys,
-    team: Option<u64>,
-    controller: Option<u64>,
-    original_controller: Option<u64>,
+// Resolve optional network fields once per serializer. Mixed groups also carry
+// explicitly computed values such as position keys or inventory slots.
+macro_rules! field_keys {
+    ($(#[$attr:meta])* $name:ident($($arg:ident: $arg_ty:ty),+) {
+        let $key:ident = $lookup:expr;
+        $($field:ident => $path:literal,)+
+    } $(with { $($(#[$doc:meta])* $extra:ident: $ty:ty = $value:expr,)+ })?) => {
+        $(#[$attr])*
+        struct $name {
+            $($field: Option<u64>,)+
+            $($($(#[$doc])* $extra: $ty,)+)?
+        }
+
+        impl $name {
+            fn resolve($($arg: $arg_ty),+) -> Self {
+                let $key = $lookup;
+                Self {
+                    $($field: $key($path),)+
+                    $($($extra: $value,)+)?
+                }
+            }
+        }
+    };
+}
+
+field_keys! {
+    /// Field keys on the `CCSPlayerPawn` serializer, resolved once.
+    #[derive(Default)]
+    PawnKeys(ctx: &Context) {
+        let key = class_keys(ctx, PLAYER_PAWN_CLASS);
+        team => "m_iTeamNum",
+        controller => "m_hController",
+        original_controller => "m_hOriginalController",
+    } with {
+        position: PositionKeys = PositionKeys::resolve(&key),
+    }
 }
 
 impl PawnKeys {
-    fn resolve(ctx: &Context) -> Self {
-        let key = class_keys(ctx, PLAYER_PAWN_CLASS);
-        Self {
-            position: PositionKeys::resolve(&key),
-            team: key("m_iTeamNum"),
-            controller: key("m_hController"),
-            original_controller: key("m_hOriginalController"),
-        }
-    }
-
     fn controller<'a>(&self, pawn: &Entity, entities: &'a EntityContainer) -> Option<&'a Entity> {
         // Dead pawns can lose m_hController while events still refer to them.
         // Preserve serial validation and prefer the current controller.
@@ -804,26 +829,16 @@ impl PawnKeys {
     }
 }
 
-/// Field keys on the `CCSPlayerController` serializer, resolved once.
-#[derive(Default)]
-struct CtrlKeys {
-    steamid: Option<u64>,
-    name: Option<u64>,
-    money: Option<u64>,
-    player_pawn: Option<u64>,
-    team: Option<u64>,
-}
-
-impl CtrlKeys {
-    fn resolve(ctx: &Context) -> Self {
+field_keys! {
+    /// Field keys on the `CCSPlayerController` serializer, resolved once.
+    #[derive(Default)]
+    CtrlKeys(ctx: &Context) {
         let key = class_keys(ctx, PLAYER_CONTROLLER_CLASS);
-        Self {
-            steamid: key("m_steamID"),
-            name: key("m_iszPlayerName"),
-            money: key("m_pInGameMoneyServices.m_iAccount"),
-            player_pawn: key("m_hPlayerPawn"),
-            team: key("m_iTeamNum"),
-        }
+        steamid => "m_steamID",
+        name => "m_iszPlayerName",
+        money => "m_pInGameMoneyServices.m_iAccount",
+        player_pawn => "m_hPlayerPawn",
+        team => "m_iTeamNum",
     }
 }
 
@@ -926,20 +941,16 @@ fn fill_loadout(
     state.inventory = inventory;
 }
 
-/// Reload field keys for one weapon class.
-struct ReloadKeys {
-    reloading: Option<u64>,
-    stealthy: Option<u64>,
+field_keys! {
+    /// Reload field keys for one weapon class.
+    ReloadKeys(serializer: &crate::entity::Serializer) {
+        let key = |name: &str| serializer.resolve_field_key(name);
+        reloading => "m_bInReload",
+        stealthy => "m_bStealthy",
+    }
 }
 
 impl ReloadKeys {
-    fn resolve(serializer: &crate::entity::Serializer) -> Self {
-        Self {
-            reloading: serializer.resolve_field_key("m_bInReload"),
-            stealthy: serializer.resolve_field_key("m_bStealthy"),
-        }
-    }
-
     fn read(&self, weapon: &Entity) -> (Option<bool>, Option<bool>) {
         if !weapon.active {
             return (Some(false), Some(false));
@@ -963,81 +974,46 @@ impl ReloadKeys {
     }
 }
 
-/// Field keys read for every [`PlayerState`], resolved once per pass. Resolving
-/// them per tick — especially the up-to-64 inventory-slot handles, each built
-/// with `format!` — costs far more than reading them, and a snapshot pass reads
-/// them on every tick.
-struct SnapshotKeys {
-    /// Numeric id of `CCSPlayerPawn`, so the per-entity class check is an integer
-    /// compare rather than a `class_name` string compare (`-1` if absent).
-    pawn_class: i32,
-    pawn: PawnKeys,
-    ctrl: CtrlKeys,
-    health: Option<u64>,
-    armor: Option<u64>,
-    velocity: [Option<u64>; 3],
-    angles: Option<u64>,
-    equip: Option<u64>,
-    equip_round_start: Option<u64>,
-    flags: Option<u64>,
-    crouched: Option<u64>,
-    walking: Option<u64>,
-    scoped: Option<u64>,
-    defusing: Option<u64>,
-    flash: Option<u64>,
-    flashing: Option<u64>,
-    in_bomb_zone: Option<u64>,
-    has_helmet: Option<u64>,
-    has_defuser: Option<u64>,
-    active_weapon: Option<u64>,
-    weapon_count: Option<u64>,
-    weapons: Vec<Option<u64>>,
-    grenade_ammo: [Option<u64>; GRENADE_AMMO_SLOTS.len()],
-    weapon_resolver: WeaponResolver,
-    weapon_reload: HashMap<i32, ReloadKeys>,
-}
-
-impl SnapshotKeys {
-    fn resolve(ctx: &Context) -> Self {
+field_keys! {
+    /// Field keys read for every [`PlayerState`], resolved once per pass. Resolving
+    /// them per tick — especially the up-to-64 inventory-slot handles, each built
+    /// with `format!` — costs far more than reading them, and a snapshot pass reads
+    /// them on every tick.
+    SnapshotKeys(ctx: &Context) {
         let key = class_keys(ctx, PLAYER_PAWN_CLASS);
-        SnapshotKeys {
-            pawn_class: ctx.class_info().id_of(PLAYER_PAWN_CLASS).unwrap_or(-1),
-            weapon_resolver: WeaponResolver::new(ctx),
-            weapon_reload: weapon_classes()
-                .filter_map(|name| {
-                    let class_id = ctx.class_info().id_of(name)?;
-                    let serializer = ctx.serializers().get(name)?;
-                    Some((class_id, ReloadKeys::resolve(serializer)))
-                })
-                .collect(),
-            pawn: PawnKeys::resolve(ctx),
-            ctrl: CtrlKeys::resolve(ctx),
-            health: key("m_iHealth"),
-            armor: key("m_ArmorValue"),
-            velocity: VELOCITY_PATHS.map(&key),
-            angles: key("m_angEyeAngles"),
-            equip: key("m_unCurrentEquipmentValue"),
-            equip_round_start: key("m_unRoundStartEquipmentValue"),
-            flags: key("m_fFlags"),
-            crouched: key("m_pMovementServices.m_bDucked"),
-            walking: key("m_bIsWalking"),
-            scoped: key("m_bIsScoped"),
-            defusing: key("m_bIsDefusing"),
-            flash: key("m_flFlashDuration"),
-            flashing: key("m_bFlashing"),
-            in_bomb_zone: key("m_bInBombZone"),
-            has_helmet: key("m_pItemServices.m_bHasHelmet"),
-            has_defuser: key("m_pItemServices.m_bHasDefuser"),
-            active_weapon: key("m_pWeaponServices.m_hActiveWeapon"),
-            // The loadout is a networked vector: its base field holds the live
-            // element count, and each element is a handle at `...m_hMyWeapons.{i}`.
-            weapon_count: key("m_pWeaponServices.m_hMyWeapons"),
-            weapons: (0..MAX_INVENTORY)
-                .map(|i| key(&format!("m_pWeaponServices.m_hMyWeapons.{i}")))
-                .collect(),
-            grenade_ammo: GRENADE_AMMO_SLOTS
-                .map(|slot| key(&format!("m_pWeaponServices.m_iAmmo.{slot}"))),
-        }
+        health => "m_iHealth",
+        armor => "m_ArmorValue",
+        angles => "m_angEyeAngles",
+        equip => "m_unCurrentEquipmentValue",
+        equip_round_start => "m_unRoundStartEquipmentValue",
+        flags => "m_fFlags",
+        crouched => "m_pMovementServices.m_bDucked",
+        walking => "m_bIsWalking",
+        scoped => "m_bIsScoped",
+        defusing => "m_bIsDefusing",
+        flash => "m_flFlashDuration",
+        flashing => "m_bFlashing",
+        in_bomb_zone => "m_bInBombZone",
+        has_helmet => "m_pItemServices.m_bHasHelmet",
+        has_defuser => "m_pItemServices.m_bHasDefuser",
+        active_weapon => "m_pWeaponServices.m_hActiveWeapon",
+        weapon_count => "m_pWeaponServices.m_hMyWeapons",
+    } with {
+        /// Numeric class id for the per-entity check, or -1 when absent.
+        pawn_class: i32 = ctx.class_info().id_of(PLAYER_PAWN_CLASS).unwrap_or(-1),
+        pawn: PawnKeys = PawnKeys::resolve(ctx),
+        ctrl: CtrlKeys = CtrlKeys::resolve(ctx),
+        velocity: [Option<u64>; 3] = VELOCITY_PATHS.map(&key),
+        // The vector count is in its base field, and its indexed fields are handles.
+        weapons: Vec<Option<u64>> = (0..MAX_INVENTORY)
+            .map(|i| key(&format!("m_pWeaponServices.m_hMyWeapons.{i}"))).collect(),
+        grenade_ammo: [Option<u64>; GRENADE_AMMO_SLOTS.len()] = GRENADE_AMMO_SLOTS
+            .map(|slot| key(&format!("m_pWeaponServices.m_iAmmo.{slot}"))),
+        weapon_resolver: WeaponResolver = WeaponResolver::new(ctx),
+        weapon_reload: HashMap<i32, ReloadKeys> = weapon_classes().filter_map(|name| {
+            let id = ctx.class_info().id_of(name)?;
+            Some((id, ReloadKeys::resolve(ctx.serializers().get(name)?)))
+        }).collect(),
     }
 }
 
@@ -1116,20 +1092,14 @@ fn resolve_event_player(
     (Some(pawn.id()), resolve_from_pawn(ctx, pawn, pk, ck))
 }
 
-/// Field keys read by [`Parser::events_with_players`], resolved once per pass.
-struct EventPlayerKeys {
-    pawn: PawnKeys,
-    controller: CtrlKeys,
-    angles: Option<u64>,
-}
-
-impl EventPlayerKeys {
-    fn resolve(ctx: &Context) -> Self {
-        Self {
-            pawn: PawnKeys::resolve(ctx),
-            controller: CtrlKeys::resolve(ctx),
-            angles: class_keys(ctx, PLAYER_PAWN_CLASS)("m_angEyeAngles"),
-        }
+field_keys! {
+    /// Field keys read by [`Parser::events_with_players`], resolved once per pass.
+    EventPlayerKeys(ctx: &Context) {
+        let key = class_keys(ctx, PLAYER_PAWN_CLASS);
+        angles => "m_angEyeAngles",
+    } with {
+        pawn: PawnKeys = PawnKeys::resolve(ctx),
+        controller: CtrlKeys = CtrlKeys::resolve(ctx),
     }
 }
 
@@ -1230,25 +1200,15 @@ fn assign_entity_id(id: Option<EntityId>, index: &mut Option<i32>, serial: &mut 
     *serial = id.map(|value| value.serial);
 }
 
-/// Field keys on the `CCSGameRulesProxy` serializer, resolved once.
-struct GameRulesKeys {
-    warmup: Option<u64>,
-    freeze: Option<u64>,
-    total_rounds: Option<u64>,
-    win_status: Option<u64>,
-    win_reason: Option<u64>,
-}
-
-impl GameRulesKeys {
-    fn resolve(ser: &crate::entity::Serializer) -> Self {
+field_keys! {
+    /// Field keys on the `CCSGameRulesProxy` serializer, resolved once.
+    GameRulesKeys(ser: &crate::entity::Serializer) {
         let key = |name: &str| ser.resolve_field_key(name);
-        Self {
-            warmup: key("m_pGameRules.m_bWarmupPeriod"),
-            freeze: key("m_pGameRules.m_bFreezePeriod"),
-            total_rounds: key("m_pGameRules.m_totalRoundsPlayed"),
-            win_status: key("m_pGameRules.m_iRoundWinStatus"),
-            win_reason: key("m_pGameRules.m_eRoundWinReason"),
-        }
+        warmup => "m_pGameRules.m_bWarmupPeriod",
+        freeze => "m_pGameRules.m_bFreezePeriod",
+        total_rounds => "m_pGameRules.m_totalRoundsPlayed",
+        win_status => "m_pGameRules.m_iRoundWinStatus",
+        win_reason => "m_pGameRules.m_eRoundWinReason",
     }
 }
 
@@ -1573,22 +1533,14 @@ fn fill_bomb(
     row.bombsite = bombsite.map(String::from);
 }
 
-/// Pawn field keys read for every [`Shot`], resolved once per pass: the shooter's
-/// view angles, scoped flag, and active-weapon handle.
-struct ShotKeys {
-    angles: Option<u64>,
-    scoped: Option<u64>,
-    weapon_handle: Option<u64>,
-}
-
-impl ShotKeys {
-    fn resolve(ctx: &Context) -> Self {
+field_keys! {
+    /// Pawn field keys read for every [`Shot`], resolved once per pass: the shooter's
+    /// view angles, scoped flag, and active-weapon handle.
+    ShotKeys(ctx: &Context) {
         let key = class_keys(ctx, PLAYER_PAWN_CLASS);
-        Self {
-            angles: key("m_angEyeAngles"),
-            scoped: key("m_bIsScoped"),
-            weapon_handle: key("m_pWeaponServices.m_hActiveWeapon"),
-        }
+        angles => "m_angEyeAngles",
+        scoped => "m_bIsScoped",
+        weapon_handle => "m_pWeaponServices.m_hActiveWeapon",
     }
 }
 
@@ -1737,22 +1689,21 @@ impl Parser {
     /// tick, and `start_tick` / `freeze_end_tick` from the surrounding
     /// `m_bFreezePeriod` transitions. Warmup freeze periods are ignored.
     ///
-    /// This performs a full entity decode (filtered to the game-rules entity),
-    /// so it is slower than [`Parser::events`].
+    /// Playback follows the game-rules entity continuously, including across
+    /// full packets and server round restores.
     pub fn rounds(&self) -> Result<Vec<Round>> {
-        let filter: HashSet<&str> = HashSet::from([GAME_RULES_CLASS]);
-        let mut tracker = RoundTracker::default();
-        self.run_to_end_filtered(&filter, |ctx| tracker.observe(ctx))?;
-        // Knife rounds need only the (cheap) `player_death` event stream.
-        if !tracker.rounds.is_empty() {
+        let mut rounds = self
+            .collect_class(GAME_RULES_CLASS, RoundTracker::observe)?
+            .rounds;
+        if !rounds.is_empty() {
             let deaths = self
                 .events_ref()?
                 .iter()
                 .filter(|e| e.name == "player_death");
             let kills = deaths.map(|e| (e.tick, Keys(&e.keys).get("weapon").unwrap_or_default()));
-            mark_knife_rounds(&mut tracker.rounds, kills);
+            mark_knife_rounds(&mut rounds, kills);
         }
-        Ok(tracker.rounds)
+        Ok(rounds)
     }
 
     /// Whether the first and last recorded game states are outside live play.
@@ -2167,10 +2118,7 @@ impl Parser {
     /// controller (Steam id, name). Slower than a raw event scan.
     pub fn kills(&self) -> Result<Vec<Kill>> {
         Ok(self
-            .event_datasets_selected(EventDatasetSelection {
-                kills: true,
-                ..Default::default()
-            })?
+            .event_datasets_selected(EventDatasetSelection::kills())?
             .kills)
     }
 
@@ -2182,10 +2130,7 @@ impl Parser {
     /// collect several enriched event datasets in one pass.
     pub fn damages(&self) -> Result<Vec<Damage>> {
         Ok(self
-            .event_datasets_selected(EventDatasetSelection {
-                damages: true,
-                ..Default::default()
-            })?
+            .event_datasets_selected(EventDatasetSelection::damages())?
             .damages)
     }
 
@@ -2198,10 +2143,7 @@ impl Parser {
     /// collect several enriched event datasets in one pass.
     pub fn bomb(&self) -> Result<Vec<BombEvent>> {
         Ok(self
-            .event_datasets_selected(EventDatasetSelection {
-                bomb: true,
-                ..Default::default()
-            })?
+            .event_datasets_selected(EventDatasetSelection::bomb())?
             .bomb)
     }
 
@@ -2485,10 +2427,7 @@ impl Parser {
     /// collect several projectile datasets in one pass.
     pub fn grenades(&self) -> Result<Vec<Grenade>> {
         Ok(self
-            .projectiles_selected(ProjectileSelection {
-                grenades: true,
-                ..Default::default()
-            })?
+            .projectiles_selected(ProjectileSelection::grenades())?
             .grenades)
     }
 
@@ -2501,10 +2440,7 @@ impl Parser {
     /// collect several projectile datasets in one pass.
     pub fn fires(&self) -> Result<Vec<Fire>> {
         Ok(self
-            .projectiles_selected(ProjectileSelection {
-                fires: true,
-                ..Default::default()
-            })?
+            .projectiles_selected(ProjectileSelection::fires())?
             .fires)
     }
 
@@ -2517,10 +2453,7 @@ impl Parser {
     /// collect several projectile datasets in one pass.
     pub fn smokes(&self) -> Result<Vec<Smoke>> {
         Ok(self
-            .projectiles_selected(ProjectileSelection {
-                smokes: true,
-                ..Default::default()
-            })?
+            .projectiles_selected(ProjectileSelection::smokes())?
             .smokes)
     }
 
@@ -2533,10 +2466,7 @@ impl Parser {
     /// weapon entities, which the shared pass now includes.
     pub fn shots(&self) -> Result<Vec<Shot>> {
         Ok(self
-            .event_datasets_selected(EventDatasetSelection {
-                shots: true,
-                ..Default::default()
-            })?
+            .event_datasets_selected(EventDatasetSelection::shots())?
             .shots)
     }
 }
@@ -2667,97 +2597,112 @@ impl PlayerTracker {
     }
 }
 
-/// One player's state at a tick (see [`Parser::snapshot`]).
-#[derive(Debug, Clone, Default, serde::Serialize)]
-pub struct PlayerState {
-    pub tick: i32,
-    pub steamid: Option<u64>,
-    pub name: Option<String>,
-    /// `"terrorist"` / `"counter-terrorist"` — a static string, so borrowed (no
-    /// per-tick allocation).
-    pub side: Option<&'static str>,
-    pub x: Option<f32>,
-    pub y: Option<f32>,
-    pub z: Option<f32>,
-    /// Networked velocity components in Hammer units per second.
-    pub velocity_x: Option<f32>,
-    pub velocity_y: Option<f32>,
-    pub velocity_z: Option<f32>,
-    /// Three-dimensional speed derived from the networked velocity vector.
-    pub velocity: Option<f32>,
-    pub pitch: f32,
-    pub yaw: f32,
-    pub health: i32,
-    pub armor: i32,
-    /// Whether the player has kevlar + helmet.
-    pub has_helmet: bool,
-    /// Whether the player has a defuse kit.
-    pub has_defuser: bool,
-    /// Whether the player is carrying the bomb (a `CC4` in their loadout).
-    pub has_bomb: bool,
-    // ── Weapons ──
-    /// Short name of the weapon the player is actively holding, if any (follows
-    /// `m_hActiveWeapon`). A static weapon name, so borrowed. (Per-shot clip and
-    /// accuracy live on [`Parser::shots`], which reads the weapon's own state.)
-    pub active_weapon: Option<&'static str>,
-    /// Short name of the primary-slot weapon (rifle / SMG / shotgun / sniper /
-    /// LMG) held, if any. A static weapon name, so borrowed (no allocation).
-    pub primary_weapon: Option<&'static str>,
-    /// Short name of the secondary-slot weapon (pistol) held, if any.
-    pub secondary_weapon: Option<&'static str>,
-    /// Number of fire grenades held (molotov and incendiary combined).
-    pub fire_grenades: i32,
-    /// Number of smoke grenades held.
-    pub smoke_grenades: i32,
-    /// Number of HE grenades held.
-    pub he_grenades: i32,
-    /// Number of flashbangs held.
-    pub flashbangs: i32,
-    /// Number of decoy grenades held.
-    pub decoy_grenades: i32,
-    // ── Economy ──
-    /// Value of the player's current equipment (`m_unCurrentEquipmentValue`).
-    pub equipment_value: i32,
-    /// Equipment value at the start of the round (`m_unRoundStartEquipmentValue`).
-    pub equipment_value_round_start: i32,
-    /// The player's cash (`m_pInGameMoneyServices.m_iAccount`).
-    pub money: i32,
-    // ── Status ──
-    /// Whether the player is fully crouched (`m_pMovementServices.m_bDucked`).
-    pub is_crouched: bool,
-    /// Whether the player is walking (moving quietly).
-    pub is_walking: bool,
-    /// Whether the player is off the ground (airborne — `m_fFlags` `FL_ONGROUND`
-    /// clear), i.e. mid-jump or falling.
-    pub is_jumping: bool,
-    /// Whether the player is currently in a bomb (plant) zone.
-    pub is_in_bomb_zone: bool,
-    /// Whether the player is scoped in.
-    pub is_scoped: bool,
-    /// Active weapon reload state (`m_bInReload`).
-    /// `Some(false)` means no reload or no active weapon.
-    /// `None` means the schema field is unavailable.
-    pub is_reloading: Option<bool>,
-    /// Whether the active weapon is reloading in stealth mode.
-    ///
-    /// This is `m_bInReload && m_bStealthy`, not an audio measurement.
-    /// `Some(false)` means no silent reload or no active weapon.
-    /// `None` means a required schema field is unavailable.
-    /// The mapping has not yet been checked against a quiet-reload demo.
-    pub is_silent_reloading: Option<bool>,
-    /// Whether the player is defusing the bomb.
-    pub is_defusing: bool,
-    /// Whether the player is currently blinded (`m_bFlashing`).
-    pub is_blinded: bool,
-    /// The replicated flash duration (`m_flFlashDuration`).
-    ///
-    /// This is the duration set when the flash starts. It is not a reliable
-    /// remaining-time counter. Use [`Self::is_blinded`] for the current state.
-    pub flash_duration: f32,
-    /// Comma-separated short names of every weapon in the loadout, in slot
-    /// order (e.g. `ak47,deagle,knife,hegrenade,flashbang,flashbang`).
-    pub inventory: String,
+/// Provide the ordered snapshot fields to the core row and the binding's column builder.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! with_player_state_fields {
+    ($visit:ident) => {
+        $visit! {
+            tick: i32,
+            steamid: Option<u64>,
+            name: Option<String>,
+            /// `"terrorist"` / `"counter-terrorist"` — a static string, so borrowed (no
+            /// per-tick allocation).
+            side: Option<&'static str>,
+            x: Option<f32>,
+            y: Option<f32>,
+            z: Option<f32>,
+            /// Networked velocity components in Hammer units per second.
+            velocity_x: Option<f32>,
+            velocity_y: Option<f32>,
+            velocity_z: Option<f32>,
+            /// Three-dimensional speed derived from the networked velocity vector.
+            velocity: Option<f32>,
+            pitch: f32,
+            yaw: f32,
+            health: i32,
+            armor: i32,
+            /// Whether the player has kevlar + helmet.
+            has_helmet: bool,
+            /// Whether the player has a defuse kit.
+            has_defuser: bool,
+            /// Whether the player is carrying the bomb (a `CC4` in their loadout).
+            has_bomb: bool,
+            // ── Weapons ──
+            /// Short name of the weapon the player is actively holding, if any (follows
+            /// `m_hActiveWeapon`). A static weapon name, so borrowed. (Per-shot clip and
+            /// accuracy live on [`Parser::shots`], which reads the weapon's own state.)
+            active_weapon: Option<&'static str>,
+            /// Short name of the primary-slot weapon (rifle / SMG / shotgun / sniper /
+            /// LMG) held, if any. A static weapon name, so borrowed (no allocation).
+            primary_weapon: Option<&'static str>,
+            /// Short name of the secondary-slot weapon (pistol) held, if any.
+            secondary_weapon: Option<&'static str>,
+            /// Number of fire grenades held (molotov and incendiary combined).
+            fire_grenades: i32,
+            /// Number of smoke grenades held.
+            smoke_grenades: i32,
+            /// Number of HE grenades held.
+            he_grenades: i32,
+            /// Number of flashbangs held.
+            flashbangs: i32,
+            /// Number of decoy grenades held.
+            decoy_grenades: i32,
+            // ── Economy ──
+            /// Value of the player's current equipment (`m_unCurrentEquipmentValue`).
+            equipment_value: i32,
+            /// Equipment value at the start of the round (`m_unRoundStartEquipmentValue`).
+            equipment_value_round_start: i32,
+            /// The player's cash (`m_pInGameMoneyServices.m_iAccount`).
+            money: i32,
+            // ── Status ──
+            /// Whether the player is fully crouched (`m_pMovementServices.m_bDucked`).
+            is_crouched: bool,
+            /// Whether the player is walking (moving quietly).
+            is_walking: bool,
+            /// Whether the player is off the ground (airborne — `m_fFlags` `FL_ONGROUND`
+            /// clear), i.e. mid-jump or falling.
+            is_jumping: bool,
+            /// Whether the player is currently in a bomb (plant) zone.
+            is_in_bomb_zone: bool,
+            /// Whether the player is scoped in.
+            is_scoped: bool,
+            /// Active weapon reload state (`m_bInReload`).
+            /// `Some(false)` means no reload or no active weapon.
+            /// `None` means the schema field is unavailable.
+            is_reloading: Option<bool>,
+            /// Whether the active weapon is reloading in stealth mode.
+            ///
+            /// This is `m_bInReload && m_bStealthy`, not an audio measurement.
+            /// `Some(false)` means no silent reload or no active weapon.
+            /// `None` means a required schema field is unavailable.
+            /// The mapping has not yet been checked against a quiet-reload demo.
+            is_silent_reloading: Option<bool>,
+            /// Whether the player is defusing the bomb.
+            is_defusing: bool,
+            /// Whether the player is currently blinded (`m_bFlashing`).
+            is_blinded: bool,
+            /// The replicated flash duration (`m_flFlashDuration`).
+            ///
+            /// This is the duration set when the flash starts. It is not a reliable
+            /// remaining-time counter. Use [`Self::is_blinded`] for the current state.
+            flash_duration: f32,
+            /// Comma-separated short names of every weapon in the loadout, in slot
+            /// order (e.g. `ak47,deagle,knife,hegrenade,flashbang,flashbang`).
+            inventory: String,
+        }
+    };
 }
+
+macro_rules! player_state {
+    ($($(#[$attr:meta])* $field:ident: $ty:ty,)+) => {
+        /// One player's state at a tick (see [`Parser::snapshot`]).
+        #[derive(Debug, Clone, Default, serde::Serialize)]
+        pub struct PlayerState { $($(#[$attr])* pub $field: $ty,)+ }
+    };
+}
+
+with_player_state_fields!(player_state);
 
 /// A team's economy at the start of one round (see [`Parser::round_economy`]).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3305,10 +3250,7 @@ impl Parser {
     /// alongside kills / damages / bomb in [`Parser::event_datasets`].
     pub fn blinds(&self) -> Result<Vec<Blind>> {
         Ok(self
-            .event_datasets_selected(EventDatasetSelection {
-                blinds: true,
-                ..Default::default()
-            })?
+            .event_datasets_selected(EventDatasetSelection::blinds())?
             .blinds)
     }
 
@@ -3326,27 +3268,19 @@ impl Parser {
     /// reported (and the knife is excluded entirely). The decode is filtered to
     /// player pawn/controller and known weapon classes.
     pub fn item_events(&self) -> Result<Vec<ItemEvent>> {
-        /// Field keys on a weapon serializer, resolved once per class.
-        struct WeaponKeys {
-            owner: Option<u64>,
-            xuid_low: Option<u64>,
-            xuid_high: Option<u64>,
-            dropped_time: Option<u64>,
-            near_buy_zone: Option<u64>,
+        field_keys! {
+            /// Field keys on a weapon serializer, resolved once per class.
+            WeaponKeys(ctx: &Context, class: &str) {
+                let key = class_keys(ctx, class);
+                owner => "m_hOwnerEntity",
+                xuid_low => "m_OriginalOwnerXuidLow",
+                xuid_high => "m_OriginalOwnerXuidHigh",
+                dropped_time => "m_flDroppedAtTime",
+                near_buy_zone => "m_bDroppedNearBuyZone",
+            }
         }
 
         impl WeaponKeys {
-            fn resolve(ctx: &Context, class: &str) -> Self {
-                let key = class_keys(ctx, class);
-                Self {
-                    owner: key("m_hOwnerEntity"),
-                    xuid_low: key("m_OriginalOwnerXuidLow"),
-                    xuid_high: key("m_OriginalOwnerXuidHigh"),
-                    dropped_time: key("m_flDroppedAtTime"),
-                    near_buy_zone: key("m_bDroppedNearBuyZone"),
-                }
-            }
-
             /// Combine the split `m_OriginalOwnerXuid{Low,High}` into a Steam id.
             fn original_owner(&self, w: &Entity) -> Option<u64> {
                 let id = (u64::from(w.get_u32(self.xuid_high)) << 32)

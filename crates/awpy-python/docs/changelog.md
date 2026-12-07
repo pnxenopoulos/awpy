@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Update to pbdems2 0.4.3 and sync the CS2 protobufs to build `2000951`.
+
+- Organize `awpy.plot` into modules by plot type. Existing plotting functions
+  are also available at their original import paths.
+
+- Add `plot.encounter_gif(demo, encounter_id)` to save a slow-motion radar replay
+  with participant health, recorded contacts, and encounter timing.
+
+- Export `awpy.WEAPONS`, the names of primary and secondary firearms.
+- Add `awpy.encounters.find(demo)` and `Demo.encounters()` to find fights with fixed
+  participants and return encounter and player tables. An optional aim-angle check
+  includes missed shots.
+
 ## 3.3.1
 
 - Keep completed rounds when a match backup is restored. Replace the discarded

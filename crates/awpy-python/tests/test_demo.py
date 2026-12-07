@@ -20,7 +20,7 @@ def default_ticks(demo: Demo) -> pl.DataFrame:
 
 @pytest.fixture(scope="module")
 def named_ticks(demo: Demo) -> pl.DataFrame:
-    return demo.ticks(["m_iTeamNum", "name", "velocity_x", "velocity"])
+    return demo.ticks(["m_iTeamNum", "name", "score", "m_iScore", "velocity_x", "velocity"])
 
 
 @pytest.fixture(scope="module")
@@ -187,6 +187,11 @@ def test_tick_aliases_resolve_pawn_and_controller_fields(named_ticks: pl.DataFra
     assert named["velocity"].max() > 0
 
 
+def test_score_alias_matches_raw_controller_score(named_ticks: pl.DataFrame) -> None:
+    assert named_ticks["score"].dtype == pl.Int64
+    assert named_ticks["score"].equals(named_ticks["m_iScore"])
+
+
 def test_raw_ticks_keep_separate_entity_identities(
     entity_ticks: pl.DataFrame, default_ticks: pl.DataFrame
 ) -> None:
@@ -207,9 +212,26 @@ def test_raw_ticks_keep_separate_entity_identities(
         ("ticks", {}),
         ("ticks", {"props": ["X", "health", "name"]}),
         ("ticks", {"props": ["m_iszPlayerName"]}),
+        (
+            "ticks",
+            {
+                "props": [
+                    "X",
+                    "name",
+                    "score",
+                    "m_iScore",
+                    "m_pActionTrackingServices.m_matchStats.m_iUtilityDamage",
+                    "money",
+                    "m_pInGameMoneyServices.m_iAccount",
+                    "m_pInGameMoneyServices.m_iStartAccount",
+                    "m_pInGameMoneyServices.m_iCashSpentThisRound",
+                    "m_pInGameMoneyServices.m_iTotalCashSpent",
+                ]
+            },
+        ),
         ("snapshots", {"every": 64}),
     ],
-    ids=["ticks", "ticks-with-names", "raw-player-name", "snapshots"],
+    ids=["ticks", "ticks-with-names", "raw-player-name", "controller-fields", "snapshots"],
 )
 def test_parallel_matches_serial(
     demo_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, options: dict
@@ -219,8 +241,9 @@ def test_parallel_matches_serial(
     serial = getattr(Demo(demo_path), method)(**options)
     monkeypatch.setenv("AWPY_TICK_SEGMENTS", "8")
     parallel = getattr(Demo(demo_path), method)(**options)
-    keys = ["tick", "steamid"]
-    assert_frame_equal(serial.sort(keys), parallel.sort(keys), check_exact=True)
+    if method == "snapshots":
+        serial, parallel = (frame.sort("tick", "steamid") for frame in (serial, parallel))
+    assert_frame_equal(serial, parallel, check_exact=True)
 
 
 @pytest.fixture(scope="module")

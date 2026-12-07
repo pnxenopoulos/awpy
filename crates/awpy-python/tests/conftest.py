@@ -7,12 +7,89 @@ or parameter. Tests that change parser state must create their own Demo.
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
+from unittest.mock import Mock
 
 import fixture_store
+import polars as pl
 import pytest
-from awpy import Demo, data
+from awpy import Demo, data, encounters
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(scope="module")
+def encounter_demo():
+    """One duel on two radar levels. Bravo takes friendly damage before Alpha hits twice."""
+    ct, t = "counter-terrorist", "terrorist"
+    demo = Mock(spec=Demo, tick_rate=64, header={"map_name": "de_duplex"}, paths=("test.dem",))
+    demo.parts = (demo,)
+    demo.seconds_to_tick.side_effect = lambda seconds: round(seconds * demo.tick_rate)
+    demo.rounds = pl.DataFrame(
+        [(1, 10, 40)],
+        orient="row",
+        schema=dict.fromkeys(("round_num", "freeze_end_tick", "end_tick"), pl.Int32),
+    )
+    demo.damages = pl.DataFrame(
+        {
+            "tick": [13, 15, 17],
+            "attacker_steamid": [3, 1, 1],
+            "attacker_name": ["Charlie", "Alpha", "Alpha"],
+            "attacker_side": [ct, t, t],
+            "dmg_health": [20, 15, 130],
+            "health_post": [80, 65, 0],
+            "victim_steamid": 2,
+            "victim_name": "Bravo",
+            "victim_side": ct,
+            "weapon": "ak47",
+        },
+        schema_overrides={"tick": pl.Int32, "victim_steamid": pl.UInt64},
+    )
+    demo.kills = demo.damages.tail(1)
+    demo.shots = demo.damages.tail(2).select(
+        "tick", steamid="attacker_steamid", side="attacker_side", weapon=pl.lit("weapon_ak47")
+    )
+    players = pl.DataFrame(
+        [(1, "Alpha", t, 100.0, 0.0, "ak47"), (2, "Bravo", ct, 200.0, -120.0, "m4a1")],
+        schema=["steamid", "name", "side", "x", "z", "primary_weapon"],
+        schema_overrides={"steamid": pl.UInt64},
+        orient="row",
+    ).with_columns(y=0.0, yaw=0.0, armor=100, equipment_value=4000, active_weapon="primary_weapon")
+    health = demo.damages.select("tick", steamid="victim_steamid", health="health_post")
+
+    def snapshots(*, ticks):
+        samples = pl.DataFrame({"tick": ticks}, schema={"tick": pl.Int32}).join(
+            players, how="cross"
+        )
+        return samples.join_asof(
+            health, on="tick", by="steamid", check_sortedness=False
+        ).with_columns(pl.col("health").fill_null(100))
+
+    demo.snapshots.side_effect = snapshots
+    demo.encounters.side_effect = lambda **opts: encounters.find(demo, **opts)
+    return demo
+
+
+@pytest.fixture(scope="module")
+def encounter_tables(encounter_demo):
+    return encounters.find(encounter_demo)
+
+
+@pytest.fixture
+def source_file(tmp_path: Path) -> Path:
+    """A valid empty header is sufficient for checks that must not decode."""
+    path = tmp_path / "single.dem"
+    path.write_bytes(b"PBDEMS2\0" + bytes(8))
+    return path
+
+
+@pytest.fixture(scope="module")
+def multipart() -> Demo:
+    """Use the local Overpass pair without downloading or reopening it per test."""
+    root = Path(__file__).resolve().parents[3]
+    paths = [root / f"apeks-vs-gamerlegion-m2-overpass-p{i}.dem" for i in (1, 2)]
+    if not all(path.is_file() for path in paths):
+        pytest.skip("local Overpass multipart recordings are unavailable")
+    return Demo([str(paths[0]), paths[1]])
 
 
 @pytest.fixture

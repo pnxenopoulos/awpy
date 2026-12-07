@@ -3,6 +3,8 @@
 //! Exposes a `Demo` class that returns demo metadata as a dict and game
 //! events / per-tick entity state as Polars `DataFrame`s.
 
+include!(concat!(env!("OUT_DIR"), "/stub_docs.rs"));
+
 mod snapshot_columns;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,8 +22,11 @@ use pyo3::types::{
     PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyMemoryView, PyString, PyTuple,
 };
 use pyo3_polars::{PyDataFrame, PySeries};
-use rayon::iter::{IndexedParallelIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, ParallelExtend, ParallelIterator,
+};
 use rayon::slice::{ParallelSlice, ParallelSliceMut};
+use rustc_hash::FxHashMap;
 use snapshot_columns::SnapshotColumns;
 
 use awpy::datasets::{
@@ -79,23 +84,43 @@ impl TicksArg {
 /// Player classes surfaced by [`Demo::ticks`] when `players_only=True`.
 const PLAYER_CLASSES: [&str; 2] = ["CCSPlayerPawn", "CCSPlayerController"];
 
-/// Cached DataFrame properties accepted by [`Demo::load`].
-const VALID_DATASETS: &[&str] = &[
-    "rounds",
-    "kills",
-    "damages",
-    "bomb",
-    "grenades",
-    "fires",
-    "smokes",
-    "shots",
-    "stats",
-    "players",
-    "round_economy",
-    "chat",
-    "blinds",
-    "item_events",
-];
+/// Keep public dataset order, getter dispatch, and grouped decode requests together.
+macro_rules! datasets {
+    ($events:ident, $projectiles:ident; $($name:ident $(: $group:ident)?),+ $(,)?) => {
+        const VALID_DATASETS: &[&str] = &[$(stringify!($name)),+];
+
+        fn dataset_selections(names: &[String]) -> PyResult<(EventDatasetSelection, ProjectileSelection)> {
+            let mut $events = EventDatasetSelection::default();
+            let mut $projectiles = ProjectileSelection::default();
+            for name in names {
+                match name.as_str() {
+                    $(stringify!($name) => { $($group.$name = true;)? },)+
+                    _ => return Err(PyValueError::new_err(format!(
+                        "unknown dataset {name:?}; valid datasets: {VALID_DATASETS:?}"
+                    ))),
+                }
+            }
+            Ok(($events, $projectiles))
+        }
+
+        impl Demo {
+            fn dataset(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+                match name {
+                    $(stringify!($name) => self.$name(py),)+
+                    "stats_with_knife_rounds" => self.player_stats(py, true),
+                    _ => unreachable!("dataset names validated above"),
+                }
+            }
+        }
+    };
+}
+
+datasets! {
+    events, projectiles;
+    rounds, kills: events, damages: events, bomb: events,
+    grenades: projectiles, fires: projectiles, smokes: projectiles,
+    shots: events, stats, players, round_economy, chat, blinds: events, item_events,
+}
 
 /// Build a `DataFrame` from columns, inferring the row count from the first
 /// column (polars 0.53's `DataFrame::new` requires an explicit height).
@@ -192,35 +217,7 @@ fn to_py_err(e: awpy::Error) -> PyErr {
     }
 }
 
-/// Read one CS2 demo or ordered recordings of one map.
-///
-/// Args:
-///     path: One string or path-like object, or a nonempty sequence in recording order.
-///
-/// Attributes:
-///     path: Source ``Path`` for a single recording. Access on a multipart demo raises
-///         ``ValueError``.
-///     paths: Source paths in recording order.
-///     parts: Each source recording as a ``Demo``.
-///     headers: Header and playback metadata for each source recording.
-///
-/// Raises:
-///     FileNotFoundError: If a file does not exist.
-///     InvalidDemoError: If a file cannot be decoded as a supported CS2 demo.
-///     ValueError: If a multipart selection is empty, incompatible, incomplete, or split during
-///         live play.
-///
-/// Notes:
-///     Single-file construction maps the file and checks its header. Multipart construction also
-///     validates round continuity and recording boundaries. Dataset properties decode on access and
-///     cache results. Multipart tables retain local ticks and include ``part``. ``players`` and
-///     ``stats`` combine Steam IDs.
-///
-/// Examples:
-///     >>> from awpy import Demo
-///     >>> demo = Demo("match.dem")
-///     >>> demo.load("kills", "damages", "shots")
-///     >>> print(demo.stats)
+#[doc = stub_doc!("Demo")]
 #[pyclass(weakref)]
 struct Demo {
     recording: Arc<Recording>,
@@ -246,10 +243,7 @@ struct Recording {
 impl Demo {
     #[new]
     #[pyo3(text_signature = "(path)")]
-    /// Open CS2 demo paths in the supplied recording order.
-    ///
-    /// Args:
-    ///     path: One string or path-like object, or a nonempty sequence in recording order.
+    #[doc = stub_doc!("Demo.__init__")]
     fn new(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<Self> {
         let path_type = py.import("pathlib")?.getattr("Path")?;
         let paths = if path.is_instance_of::<PyString>() || path.hasattr("__fspath__")? {
@@ -292,10 +286,7 @@ impl Demo {
         Ok(demo)
     }
 
-    /// Read the source paths in recording order.
-    ///
-    /// Returns:
-    ///     Source Path objects in supplied order.
+    #[doc = stub_doc!("Demo.paths")]
     #[getter]
     fn paths<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let paths = if self.parts.is_empty() {
@@ -322,10 +313,7 @@ impl Demo {
             .call1((&self.recording.path,))
     }
 
-    /// Read each source recording as a Demo.
-    ///
-    /// Returns:
-    ///     Source Demo objects in supplied order.
+    #[doc = stub_doc!("Demo.parts")]
     #[getter]
     fn parts(slf: PyRef<'_, Self>) -> PyResult<Bound<'_, PyTuple>> {
         let py = slf.py();
@@ -336,10 +324,7 @@ impl Demo {
         }
     }
 
-    /// Read header and playback metadata for each recording.
-    ///
-    /// Returns:
-    ///     One header dictionary for each source recording.
+    #[doc = stub_doc!("Demo.headers")]
     #[getter]
     fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let headers = if self.parts.is_empty() {
@@ -353,10 +338,7 @@ impl Demo {
         PyTuple::new(py, headers)
     }
 
-    /// Describe the loaded Awpy object.
-    ///
-    /// Returns:
-    ///     A short object description.
+    #[doc = stub_doc!("Demo.__repr__")]
     fn __repr__(&self) -> String {
         if self.parts.is_empty() {
             format!("Demo(path={:?})", self.recording.path)
@@ -365,35 +347,16 @@ impl Demo {
         }
     }
 
-    /// List cached dataset names accepted by Demo.load.
-    ///
-    /// Returns:
-    ///     Supported dataset names as strings.
+    #[doc = stub_doc!("Demo.available_datasets")]
     #[staticmethod]
     fn available_datasets() -> Vec<&'static str> {
         VALID_DATASETS.to_vec()
     }
 
-    /// Decode and cache selected Awpy datasets.
-    ///
-    /// Args:
-    ///     *datasets: Dataset names from ``available_datasets()``.
-    ///
-    /// Raises:
-    ///     ValueError: If any name is unknown, before decoding starts.
-    ///
-    /// Notes:
-    ///     Compatible combat and projectile requests share passes. Stats reuse combat, round, and
-    ///     roster inputs. Already cached datasets are skipped.
+    #[doc = stub_doc!("Demo.load")]
     #[pyo3(signature = (*datasets))]
     fn load(&self, py: Python<'_>, datasets: Vec<String>) -> PyResult<()> {
-        for name in &datasets {
-            if !VALID_DATASETS.contains(&name.as_str()) {
-                return Err(PyValueError::new_err(format!(
-                    "unknown dataset {name:?}; valid datasets: {VALID_DATASETS:?}"
-                )));
-            }
-        }
+        let (event_selection, projectile_selection) = dataset_selections(&datasets)?;
 
         if !self.parts.is_empty() {
             let native: Vec<_> = datasets
@@ -411,22 +374,6 @@ impl Demo {
         }
 
         let wants_stats = datasets.iter().any(|name| name == "stats");
-        let mut event_selection = EventDatasetSelection::default();
-        let mut projectile_selection = ProjectileSelection::default();
-        for name in &datasets {
-            match name.as_str() {
-                "kills" => event_selection.kills = true,
-                "damages" => event_selection.damages = true,
-                "bomb" => event_selection.bomb = true,
-                "blinds" => event_selection.blinds = true,
-                "shots" => event_selection.shots = true,
-                "grenades" => projectile_selection.grenades = true,
-                "fires" => projectile_selection.fires = true,
-                "smokes" => projectile_selection.smokes = true,
-                _ => {}
-            }
-        }
-
         // A fresh stats pass can fully enrich requested bomb/shot rows while it
         // is already tracking combat, rounds, and players.
         if wants_stats
@@ -450,16 +397,7 @@ impl Demo {
         Ok(())
     }
 
-    /// Read cached CS2 header and playback metadata.
-    ///
-    /// Returns:
-    ///     The header dictionary. Multipart playback fields are retained in ``headers``.
-    ///
-    /// Notes:
-    ///     Keys: ``map_name``, ``server_name``, ``client_name``, ``build_num``,
-    ///     ``demo_version_name``, ``game_directory``, and (when available)
-    ///     ``playback_ticks``, ``playback_frames``, ``playback_time``.
-    ///     Multipart playback fields are in ``headers`` instead.
+    #[doc = stub_doc!("Demo.header")]
     #[getter]
     fn header<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let header = self.recording.parser.file_header().map_err(to_py_err)?;
@@ -481,39 +419,18 @@ impl Demo {
         Ok(dict)
     }
 
-    /// Read the CS2 recording tick rate.
-    ///
-    /// Returns:
-    ///     Ticks per second from playback timing, or 64.0 when timing is unavailable.
-    ///
-    /// Notes:
-    ///     Returns ``64.0`` when playback timing is unavailable.
+    #[doc = stub_doc!("Demo.tick_rate")]
     #[getter]
     fn tick_rate(&self) -> f32 {
         self.recording.parser.tickrate()
     }
 
-    /// Convert a local demo tick to seconds from recording start.
-    ///
-    /// Args:
-    ///     tick: Local signed demo tick.
-    ///
-    /// Returns:
-    ///     Seconds, using the demo tick rate.
+    #[doc = stub_doc!("Demo.tick_to_seconds")]
     fn tick_to_seconds(&self, tick: i32) -> f64 {
         f64::from(tick) / f64::from(self.recording.parser.tickrate())
     }
 
-    /// Convert recording seconds to the nearest local demo tick.
-    ///
-    /// Args:
-    ///     seconds: Finite seconds from recording start. Negative values are permitted.
-    ///
-    /// Returns:
-    ///     The nearest signed 32-bit tick.
-    ///
-    /// Raises:
-    ///     ValueError: If the value is nonfinite or outside the supported tick range.
+    #[doc = stub_doc!("Demo.seconds_to_tick")]
     fn seconds_to_tick(&self, seconds: f64) -> PyResult<i32> {
         let tick = (seconds * f64::from(self.recording.parser.tickrate())).round();
         if !tick.is_finite() || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&tick) {
@@ -524,17 +441,7 @@ impl Demo {
         Ok(tick as i32)
     }
 
-    /// Read the cached CS2 game-event mapping.
-    ///
-    /// Returns:
-    ///     The cached Events mapping.
-    ///
-    /// Notes:
-    ///     Use ``demo.events.names`` to list names and ``demo.events[name]`` or
-    ///     attribute access to read a cached DataFrame::
-    ///
-    ///         demo.events.player_death
-    ///         demo.events["player_ping"]
+    #[doc = stub_doc!("Demo.events")]
     #[getter]
     fn events(&self, py: Python<'_>) -> PyResult<Py<Events>> {
         if let Some(cached) = self.events_cache.get() {
@@ -581,26 +488,7 @@ impl Demo {
             .clone_ref(py))
     }
 
-    /// Read selected networked CS2 properties at every recorded tick.
-    ///
-    /// Args:
-    ///     props: Raw field names or aliases. Defaults to ``X``, ``Y``, ``Z``, ``health``,
-    ///         ``armor``, and ``team_num``.
-    ///     players_only: Merge each player pawn and controller when true; read all entities when
-    ///         false.
-    ///     part: Zero-based source recording. Required for multipart explicit ticks or windows.
-    ///
-    /// Returns:
-    ///     A Polars DataFrame. Player rows include ``tick`` and ``steamid``. Entity rows include
-    ///     ``tick``, ``entity_id``, ``entity_serial``, and ``class_name``. Multipart queries also
-    ///     include ``part``.
-    ///
-    /// Notes:
-    ///     Aliases include ``X``, ``Y``, ``Z``, ``velocity_x``, ``velocity_y``, ``velocity_z``,
-    ///     ``velocity``, ``health``, ``armor``, ``team_num``, ``name``, and ``money``. Types are
-    ///     Int64, Float64, Boolean, or String; mixed integers and floats use Float64. Use entity ID
-    ///     and serial together. Pawn fields and names can decode in parallel; other controller
-    ///     fields and all-entity queries use serial decoding. Results are not cached.
+    #[doc = stub_doc!("Demo.ticks")]
     #[pyo3(signature = (props=None, players_only=true, *, part=None))]
     #[pyo3(text_signature = "($self, props=None, players_only=True, *, part=None)")]
     fn ticks(
@@ -630,12 +518,21 @@ impl Demo {
             // Cache field keys by class ID. This avoids a string allocation for
             // each entity lookup.
             let mut key_cache: HashMap<i32, Vec<Option<u64>>> = HashMap::new();
+            let parser = &self.recording.parser;
+            let serializers = parser.parse_send_tables().map_err(to_py_err)?;
+            let selection = parser
+                .tick_property_filter(
+                    serializers
+                        .iter()
+                        .map(|(name, _)| (name, props.clone()))
+                        .collect(),
+                )
+                .map_err(to_py_err)?;
 
             // `players_only=False`: dump every entity separately (the merged
             // one-row-per-player path returned earlier).
-            self.recording
-                .parser
-                .run_to_end(|ctx| {
+            parser
+                .run_to_end_with_properties(selection.as_ref(), |ctx| {
                     for (_, entity) in ctx.entities().iter() {
                         if !entity.active {
                             continue;
@@ -672,17 +569,7 @@ impl Demo {
         })
     }
 
-    /// Read cached CS2 round timings, winners, and end reasons.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     One row per round with ``round_num``, ``start_tick``,
-    ///     ``freeze_end_tick``, ``end_tick``, ``winner`` (team number),
-    ///     ``winner_side``, ``reason``, and ``reason_name``. Reconstructed from
-    ///     ``CCSGameRules`` state, so it works on demos without ``round_start`` /
-    ///     ``round_end`` events.
+    #[doc = stub_doc!("Demo.rounds")]
     #[getter]
     fn rounds(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let rounds = self.parsed_rounds(py)?;
@@ -691,88 +578,75 @@ impl Demo {
         })
     }
 
-    /// Read cached CS2 kills and resolved participants.
+    /// Find fixed groups of opponents engaged in combat during live rounds.
+    ///
+    /// Args:
+    ///     max_gap_seconds: Maximum time between contacts to keep a pair engaged.
+    ///     aim_tolerance_degrees: If supplied, include missed firearm shots with one
+    ///         plausible enemy within this angle and a clear map sightline.
     ///
     /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     ``is_trade`` marks a kill that avenges a teammate within 5.25 seconds.
-    ///     ``victim_traded`` marks the earlier death; stats count it as ``traded_deaths``.
-    ///     Each kill trades only the earliest qualifying death. A kill can have both flags.
+    ///     Two Polars DataFrames: encounters and encounter_players, joined by encounter_id.
+    #[pyo3(signature = (*, max_gap_seconds=1.0, aim_tolerance_degrees=None))]
+    fn encounters(
+        slf: PyRef<'_, Self>,
+        max_gap_seconds: f64,
+        aim_tolerance_degrees: Option<f64>,
+    ) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let options = PyDict::new(py);
+        options.set_item("max_gap_seconds", max_gap_seconds)?;
+        options.set_item("aim_tolerance_degrees", aim_tolerance_degrees)?;
+        Ok(py
+            .import("awpy.encounters")?
+            .getattr("find")?
+            .call((slf,), Some(&options))?
+            .unbind())
+    }
+
+    #[doc = stub_doc!("Demo.kills")]
     #[getter]
     fn kills(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         event_frame!(self, py, kills)
     }
 
-    /// Read cached CS2 player_hurt events and resolved participants.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
+    #[doc = stub_doc!("Demo.damages")]
     #[getter]
     fn damages(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         event_frame!(self, py, damages)
     }
 
-    /// Read cached CS2 bomb actions.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
+    #[doc = stub_doc!("Demo.bomb")]
     #[getter]
     fn bomb(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         event_frame!(self, py, bomb)
     }
 
-    /// Read cached CS2 grenade trajectories with observed start and end ticks.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
+    #[doc = stub_doc!("Demo.grenades")]
     #[getter]
     fn grenades(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.projectile_frame(py, "grenades", |cache| &cache.grenades)
     }
 
-    /// Read cached CS2 fire intervals.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
+    #[doc = stub_doc!("Demo.fires")]
     #[getter]
     fn fires(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.projectile_frame(py, "fires", |cache| &cache.fires)
     }
 
-    /// Read cached CS2 smoke intervals.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
+    #[doc = stub_doc!("Demo.smokes")]
     #[getter]
     fn smokes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.projectile_frame(py, "smokes", |cache| &cache.smokes)
     }
 
-    /// Read cached CS2 shots with player and weapon state.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     Built in the same single pass as kills / damages / bomb / blinds.
+    #[doc = stub_doc!("Demo.shots")]
     #[getter]
     fn shots(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         event_frame!(self, py, shots)
     }
 
-    /// Read cached CS2 match statistics for each player.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     Knife rounds are excluded. Includes kills, deaths, assists, headshots,
-    ///     openings, trades, multikills, KAST, ADR, clutches, and utility.
-    ///     ``clutch_1v1`` through ``clutch_1v5`` count wins by the opponent count
-    ///     when the clutch started. Their sum is ``clutches_won``.
-    ///     See the dataset and reference guides for columns and definitions.
+    #[doc = stub_doc!("Demo.stats")]
     #[getter]
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if let Some((kills, damages, blinds, shots)) =
@@ -799,16 +673,7 @@ impl Demo {
         })
     }
 
-    /// Read CS2 player statistics with optional knife rounds.
-    ///
-    /// Args:
-    ///     include_knife_rounds: Include rounds marked ``is_knife_round`` when true.
-    ///
-    /// Returns:
-    ///     A cached Polars scoreboard with one row per player.
-    ///
-    /// Notes:
-    ///     Both variants reuse decoded inputs. The default is the same cached result as ``stats``.
+    #[doc = stub_doc!("Demo.player_stats")]
     #[pyo3(signature = (include_knife_rounds=false))]
     #[pyo3(text_signature = "($self, include_knife_rounds=False)")]
     fn player_stats(&self, py: Python<'_>, include_knife_rounds: bool) -> PyResult<Py<PyAny>> {
@@ -826,15 +691,7 @@ impl Demo {
         })
     }
 
-    /// Read the cached CS2 player roster.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     Columns: ``steamid``, ``name``, ``side``, and ``team_clan_name``.
-    ///     Bots have Steam ID 0. Side and team name are the last observed values.
-    ///     Team names come from ``CCSTeam`` and are null when not set.
+    #[doc = stub_doc!("Demo.players")]
     #[getter]
     fn players(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let players = self.parsed_players(py)?;
@@ -843,15 +700,7 @@ impl Demo {
         })
     }
 
-    /// Read cached CS2 team equipment values and buy types.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     One row per (round, side): ``round_num``, ``side``, ``equipment_value``
-    ///     (the team's total at freeze end), ``buy_type`` (``pistol`` / ``eco`` /
-    ///     ``force`` / ``full``), and ``n_players``.
+    #[doc = stub_doc!("Demo.round_economy")]
     #[getter]
     fn round_economy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.cached_frame(py, "round_economy", || {
@@ -860,17 +709,7 @@ impl Demo {
         })
     }
 
-    /// Read cached CS2 chat messages.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     Decoded from ``SayText``, ``SayText2``, and ``SayTextChannel``. Columns:
-    ///     ``tick``, ``entity_index`` (the sender's controller slot), ``name``,
-    ///     ``message``, and ``channel`` (e.g. ``Cstrike_Chat_All`` for all-chat,
-    ///     ``Cstrike_Chat_T`` / ``Cstrike_Chat_CT`` for team chat). Server-side
-    ///     (GOTV) demos often strip chat entirely — an empty frame is normal.
+    #[doc = stub_doc!("Demo.chat")]
     #[getter]
     fn chat(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.cached_frame(py, "chat", || {
@@ -879,31 +718,13 @@ impl Demo {
         })
     }
 
-    /// Read cached CS2 flash victims, throwers, and durations.
-    ///
-    /// Returns:
-    ///     The cached Polars DataFrame. See the dataset guide for all columns.
-    ///
-    /// Notes:
-    ///     Reconstructed from pawn flash state and ``flashbang_detonate`` (so it
-    ///     works even on GOTV demos, which omit the ``player_blind`` event).
-    ///     Columns: ``tick``, the resolved ``attacker_*`` (thrower) and
-    ///     ``victim_*`` (blinded player) ``steamid`` / ``name`` / ``side`` /
-    ///     ``x`` / ``y`` / ``z``, and ``duration`` (blind seconds).
+    #[doc = stub_doc!("Demo.blinds")]
     #[getter]
     fn blinds(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         event_frame!(self, py, blinds)
     }
 
-    /// Read cached CS2 item purchases, pickups, and drops.
-    ///
-    /// Returns:
-    ///     A Polars DataFrame with transaction tick, action, player, item, position, original
-    ///     owner, cost, and buy-zone state.
-    ///
-    /// Notes:
-    ///     Transactions are reconstructed from inventory state, including demos without
-    ///     item_purchase events.
+    #[doc = stub_doc!("Demo.item_events")]
     #[getter]
     fn item_events(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.cached_frame(py, "item_events", || {
@@ -912,14 +733,7 @@ impl Demo {
         })
     }
 
-    /// Read cached CS2 server console variables.
-    ///
-    /// Returns:
-    ///     dict[str, str].
-    ///
-    /// Notes:
-    ///     Collected from the demo's ``net_SetConVar`` messages; when a convar is
-    ///     set more than once, the last value wins.
+    #[doc = stub_doc!("Demo.convars")]
     #[getter]
     fn convars<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let convars = py
@@ -939,36 +753,7 @@ impl Demo {
         Ok(dict)
     }
 
-    /// Read CS2 player state at selected local ticks.
-    ///
-    /// Args:
-    ///     ticks: One local demo tick or a sequence of local ticks.
-    ///     every: Positive sampling stride in ticks. Do not combine with ``seconds``.
-    ///     seconds: Positive sampling interval in seconds. Do not combine with ``every``.
-    ///     events: One game-event name or a sequence of names whose ticks are selected.
-    ///     start_tick: Inclusive lower bound. Alone with ``end_tick``, select every tick in the
-    ///         window.
-    ///     end_tick: Inclusive upper bound for the selected ticks.
-    ///     part: Zero-based source recording. Required for multipart explicit ticks or windows.
-    ///
-    /// Returns:
-    ///     A Polars DataFrame with one row per active player and tick. See
-    ///     ``awpy.SNAPSHOT_PROPERTIES`` for fields. Multipart queries add ``part``.
-    ///
-    /// Raises:
-    ///     ValueError: If selectors conflict, no selector is supplied, or a multipart local query
-    ///         has no part.
-    ///
-    /// Notes:
-    ///     The window bounds the other selectors. One to four explicit ticks without other
-    ///     selectors use keyframe seeks. Other requests decode keyframe segments in parallel.
-    ///     Results are not cached.
-    ///
-    /// Examples:
-    ///     >>> from awpy import Demo
-    ///     >>> demo = Demo("match.dem")
-    ///     >>> sampled = demo.snapshots(seconds=1.0)
-    ///     >>> exact = demo.snapshots(ticks=[10000, 10100])
+    #[doc = stub_doc!("Demo.snapshots")]
     #[pyo3(signature = (*, ticks=None, every=None, seconds=None, events=None, start_tick=None, end_tick=None, part=None))]
     #[pyo3(
         text_signature = "($self, *, ticks=None, every=None, seconds=None, events=None, start_tick=None, end_tick=None, part=None)"
@@ -1152,27 +937,6 @@ impl Demo {
             parts: Vec::new(),
             events_cache: OnceLock::new(),
             frames_cache: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn dataset(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
-        match name {
-            "stats" => self.stats(py),
-            "stats_with_knife_rounds" => self.player_stats(py, true),
-            "rounds" => self.rounds(py),
-            "kills" => self.kills(py),
-            "damages" => self.damages(py),
-            "bomb" => self.bomb(py),
-            "grenades" => self.grenades(py),
-            "fires" => self.fires(py),
-            "smokes" => self.smokes(py),
-            "shots" => self.shots(py),
-            "players" => self.players(py),
-            "round_economy" => self.round_economy(py),
-            "chat" => self.chat(py),
-            "blinds" => self.blinds(py),
-            "item_events" => self.item_events(py),
-            _ => unreachable!("dataset names validated above"),
         }
     }
 
@@ -1432,64 +1196,54 @@ impl Demo {
     /// `ticks(players_only=True)`: one row per player per tick, decoded in
     /// **parallel** across keyframe segments.
     ///
-    /// Anchors on each player pawn and folds in its controller (so a player is a
-    /// single `steamid`-keyed row, not separate pawn/controller rows), reading
-    /// each prop from whichever entity defines it. Player pawn + controller state
-    /// is fully re-keyframed at every `DEM_FullPacket`, so the demo is split at
-    /// those keyframes and the segments decoded concurrently, then stitched back
-    /// in tick order — identical to a single serial pass. Only the two player
-    /// classes are decoded.
+    /// Merge each pawn with its controller, preserving tick order across
+    /// segments. A query requiring history outside a keyframe uses one segment.
     fn ticks_by_player(&self, props: &[String]) -> PyResult<PyDataFrame> {
-        let filter: HashSet<&str> = HashSet::from(PLAYER_CLASSES);
-        let parser = &self.recording.parser;
-
-        // The original controller identifies dead pawns at a cold keyframe.
-        // Names can therefore stay parallel and are read at each tick, including
-        // name changes. Other controller-only fields retain the serial fallback
-        // until their keyframe behavior has been verified independently.
-        let needs_serial = {
-            let ctx = parser.parse_init().map_err(to_py_err)?;
-            let keys = PlayerTickKeys::resolve(&ctx, props);
-            requires_serial_controller(&keys.props, keys.name)
-        };
-        let parts = parser
-            .map_segments(!needs_serial, |segment| {
-                let (start, end_tick) = segment.unwrap_or((None, i32::MAX));
-                run_tick_segment(parser, &filter, props, start, end_tick)
-            })
-            .map_err(to_py_err)?;
+        let parts = player_tick_parts(&self.recording.parser, props).map_err(to_py_err)?;
 
         // A player's Steam id is constant for one pawn identity, so union each
         // segment's map to fill early rows before the sticky controller link
         // reappears. Including the serial prevents a reused slot from inheriting
         // another occupant's Steam id.
-        let mut identity_steamid: HashMap<EntityId, u64> = HashMap::new();
+        let mut identity_steamid: FxHashMap<EntityId, u64> = FxHashMap::default();
         for part in &parts {
             identity_steamid.extend(part.identity_steamid.iter().map(|(&k, &v)| (k, v)));
         }
 
         // Stitch the segments back together in tick order.
-        let mut ticks: Vec<i64> = Vec::new();
-        let mut steamids: Vec<Option<u64>> = Vec::new();
-        let mut col_parts: Vec<Vec<TickColumn>> = (0..props.len()).map(|_| Vec::new()).collect();
+        let workers = parts.len();
+        let rows = parts.iter().map(|part| part.ticks.len()).sum();
+        let mut ticks = Vec::with_capacity(rows);
+        let mut steamids = PrimitiveChunkedBuilder::<UInt64Type>::new("steamid".into(), rows);
+        let mut col_parts: Vec<Vec<TickColumn>> =
+            props.iter().map(|_| Vec::with_capacity(workers)).collect();
         for part in parts {
             ticks.extend(part.ticks);
-            steamids.extend(
-                part.pawn_ids
-                    .iter()
-                    .map(|i| identity_steamid.get(i).copied()),
-            );
-            for (i, c) in part.cols.into_iter().enumerate() {
-                col_parts[i].push(c);
+            for id in part.pawn_ids {
+                steamids.append_option(identity_steamid.get(&id).copied());
+            }
+            for (segments, column) in col_parts.iter_mut().zip(part.cols) {
+                segments.push(column);
             }
         }
 
-        let mut columns: Vec<Column> = vec![
+        let mut columns = vec![
             Column::new("tick".into(), ticks),
-            nullable_u64_column("steamid", steamids.into_iter()),
+            steamids.finish().into_column(),
         ];
-        for (prop, parts) in props.iter().zip(col_parts) {
-            columns.push(TickColumn::concat(parts).into_column(prop.as_str()));
+        let finish = |(name, parts): (&String, Vec<TickColumn>)| {
+            TickColumn::concat(parts).into_column(name.as_str())
+        };
+        if workers > 1 && props.len() > 1 {
+            columns.par_extend(
+                props
+                    .into_par_iter()
+                    .zip(col_parts.into_par_iter())
+                    .with_min_len(props.len().div_ceil(workers))
+                    .map(finish),
+            );
+        } else {
+            columns.extend(props.iter().zip(col_parts).map(finish));
         }
         let df = df_from_columns(columns).map_err(polars_err)?;
         Ok(PyDataFrame(df))
@@ -1623,21 +1377,7 @@ fn validate_rounds(
     Ok(last.expect("nonempty round list"))
 }
 
-/// Read recorded CS2 game events as cached Polars DataFrames.
-///
-/// Attributes:
-///     names: Sorted recorded event names.
-///     counts: Event names mapped to occurrence counts.
-///
-/// Notes:
-///     Each frame contains ``tick`` and string-valued event fields. Participant fields such as
-///     ``attacker`` are user IDs. Dedicated datasets resolve Steam IDs. Multipart event frames also
-///     contain ``part``.
-///
-/// Examples:
-///     >>> from awpy import Demo
-///     >>> events = Demo("match.dem").events
-///     >>> deaths = events["player_death"]
+#[doc = stub_doc!("Events")]
 #[pyclass]
 struct Events {
     /// The parser's single shared copy of the decoded event stream.
@@ -1690,19 +1430,13 @@ impl Events {
 
 #[pymethods]
 impl Events {
-    /// List recorded CS2 game-event names.
-    ///
-    /// Returns:
-    ///     Sorted event names present in the demo.
+    #[doc = stub_doc!("Events.names")]
     #[getter]
     fn names(&self) -> Vec<String> {
         self.groups.keys().cloned().collect()
     }
 
-    /// Count each recorded CS2 game-event name.
-    ///
-    /// Returns:
-    ///     Event names mapped to occurrence counts.
+    #[doc = stub_doc!("Events.counts")]
     #[getter]
     fn counts(&self) -> BTreeMap<String, usize> {
         self.groups
@@ -1711,68 +1445,35 @@ impl Events {
             .collect()
     }
 
-    /// Describe the loaded Awpy object.
-    ///
-    /// Returns:
-    ///     A short object description.
+    #[doc = stub_doc!("Events.__repr__")]
     fn __repr__(&self) -> String {
         let names: Vec<&str> = self.groups.keys().map(String::as_str).collect();
         format!("Events([{}])", names.join(", "))
     }
 
-    /// Count the loaded entries.
-    ///
-    /// Returns:
-    ///     The number of distinct recorded event names.
+    #[doc = stub_doc!("Events.__len__")]
     fn __len__(&self) -> usize {
         self.groups.len()
     }
 
-    /// Check whether a CS2 event name was recorded.
-    ///
-    /// Args:
-    ///     name: Game-event name.
-    ///
-    /// Returns:
-    ///     True if the demo contains this event.
+    #[doc = stub_doc!("Events.__contains__")]
     fn __contains__(&self, name: &str) -> bool {
         self.groups.contains_key(name)
     }
 
-    /// Iterate over recorded CS2 event names.
-    ///
-    /// Returns:
-    ///     An iterator over sorted event names.
+    #[doc = stub_doc!("Events.__iter__")]
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PyIterator>> {
         let names = PyList::new(slf.py(), slf.names())?;
         Ok(names.try_iter()?.unbind())
     }
 
-    /// Read one recorded CS2 game-event table.
-    ///
-    /// Args:
-    ///     name: Game-event name.
-    ///
-    /// Returns:
-    ///     A cached Polars DataFrame with tick and raw event fields.
-    ///
-    /// Raises:
-    ///     KeyError: If the demo has no event with that name.
+    #[doc = stub_doc!("Events.__getitem__")]
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         self.frame(py, name)?
             .ok_or_else(|| PyKeyError::new_err(format!("no event '{name}' in this demo")))
     }
 
-    /// Read one recorded CS2 game-event table.
-    ///
-    /// Args:
-    ///     name: Game-event name.
-    ///
-    /// Returns:
-    ///     A cached Polars DataFrame with tick and raw event fields.
-    ///
-    /// Raises:
-    ///     AttributeError: If the demo has no event with that name.
+    #[doc = stub_doc!("Events.__getattr__")]
     fn __getattr__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         self.frame(py, name)?.ok_or_else(|| {
             PyAttributeError::new_err(format!(
@@ -1831,30 +1532,7 @@ fn resolve_asset_source(
     Ok(path)
 }
 
-/// Check CS2 line of sight against static collision geometry.
-///
-/// Args:
-///     source: CS2 map name or local ``.mesh`` path. A ``Path`` is always a file path.
-///     version: awpy-data ClientVersion for a map name. Omit to select the newest cached release;
-///         an empty cache selects the latest release.
-///
-/// Attributes:
-///     path: The loaded mesh path.
-///     triangle_count: Number of collision triangles.
-///
-/// Raises:
-///     FileNotFoundError: If the mesh file or map asset is missing.
-///     ValueError: If the mesh is invalid or a version is combined with a file path.
-///
-/// Notes:
-///     Coordinates use Hammer units, with Z vertical. Missing map assets download through
-///     ``awpy.data``. Reuse the checker to retain its spatial index. Smokes, moving doors, and
-///     bullet penetration are not modeled.
-///
-/// Examples:
-///     >>> from awpy import VisibilityChecker
-///     >>> checker = VisibilityChecker("de_inferno")
-///     >>> clear = checker.is_visible((-158.6, 819.1, 103.7), (1258.0, 455.5, 181.2))
+#[doc = stub_doc!("VisibilityChecker")]
 #[pyclass]
 struct VisibilityChecker {
     mesh: VisibilityMesh,
@@ -1867,12 +1545,7 @@ impl VisibilityChecker {
     #[new]
     #[pyo3(signature = (source, *, version=None))]
     #[pyo3(text_signature = "(source, *, version=None)")]
-    /// Load a CS2 collision mesh and build its spatial index.
-    ///
-    /// Args:
-    ///     source: CS2 map name or local ``.mesh`` path. A ``Path`` is always a file path.
-    ///     version: awpy-data ClientVersion for a map name. Omit to select the newest cached
-    ///         release; an empty cache selects the latest release.
+    #[doc = stub_doc!("VisibilityChecker.__init__")]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -1883,10 +1556,7 @@ impl VisibilityChecker {
         Ok(Self { mesh, path })
     }
 
-    /// Describe the loaded Awpy object.
-    ///
-    /// Returns:
-    ///     A short object description.
+    #[doc = stub_doc!("VisibilityChecker.__repr__")]
     fn __repr__(&self) -> String {
         format!(
             "VisibilityChecker(path={:?}, triangles={})",
@@ -1901,62 +1571,19 @@ impl VisibilityChecker {
         self.mesh.triangle_count()
     }
 
-    /// Check whether static geometry leaves a CS2 line segment clear.
-    ///
-    /// Args:
-    ///     a: Start ``(x, y, z)`` in Hammer units.
-    ///     b: End ``(x, y, z)`` in Hammer units.
-    ///
-    /// Returns:
-    ///     True if no collision triangle blocks the segment.
+    #[doc = stub_doc!("VisibilityChecker.is_visible")]
     #[pyo3(text_signature = "($self, a, b)")]
     fn is_visible(&self, a: [f32; 3], b: [f32; 3]) -> bool {
         self.mesh.is_visible(a, b)
     }
 
-    /// Check whether static geometry blocks a CS2 line segment.
-    ///
-    /// Args:
-    ///     a: Start ``(x, y, z)`` in Hammer units.
-    ///     b: End ``(x, y, z)`` in Hammer units.
-    ///
-    /// Returns:
-    ///     True if a collision triangle blocks the segment. The complement of ``is_visible``.
+    #[doc = stub_doc!("VisibilityChecker.is_occluded")]
     #[pyo3(text_signature = "($self, a, b)")]
     fn is_occluded(&self, a: [f32; 3], b: [f32; 3]) -> bool {
         self.mesh.is_occluded(a, b)
     }
 
-    /// Check whether static geometry leaves each of many CS2 line segments clear.
-    ///
-    /// Args:
-    ///     a: Start ``(x, y, z)`` shared by every segment, or an ``(N, 3)`` array of starts.
-    ///     b: Ends as an ``(N, 3)`` array, in Hammer units.
-    ///     threads: Most threads to use. Omit to use a shared pool with a thread per core
-    ///         (``RAYON_NUM_THREADS`` sets its size). Pass ``1`` inside a process pool that
-    ///         already uses every core.
-    ///
-    /// Returns:
-    ///     A Boolean ``polars.Series`` named ``visible``, one value per segment. Each value
-    ///     equals ``is_visible`` on the same pair.
-    ///
-    /// Raises:
-    ///     ValueError: If a shape is wrong, ``a`` holds neither 1 nor ``N`` points, or
-    ///         ``threads`` is below 1.
-    ///     TypeError: If the points are not float values.
-    ///     RuntimeError: If a pool of ``threads`` threads cannot be created.
-    ///
-    /// Notes:
-    ///     Points may be NumPy arrays or other buffers of ``float32`` or ``float64`` values, or
-    ///     sequences of ``(x, y, z)`` triples. ``float64`` rounds to ``float32`` as
-    ///     ``is_visible`` rounds Python floats. Inputs are copied, then the segments are checked
-    ///     in parallel with the GIL released.
-    ///
-    /// Examples:
-    ///     >>> from awpy import VisibilityChecker
-    ///     >>> checker = VisibilityChecker("de_inferno")
-    ///     >>> eye = (-158.6, 819.1, 103.7)
-    ///     >>> clear = checker.is_visible_many(eye, [(1258.0, 455.5, 181.2), (0.0, 0.0, 64.0)])
+    #[doc = stub_doc!("VisibilityChecker.is_visible_many")]
     #[pyo3(signature = (a, b, *, threads=None))]
     #[pyo3(text_signature = "($self, a, b, *, threads=None)")]
     fn is_visible_many(
@@ -1971,22 +1598,7 @@ impl VisibilityChecker {
         Ok(PySeries(Series::new("visible".into(), out)))
     }
 
-    /// Check whether static geometry blocks each of many CS2 line segments.
-    ///
-    /// Args:
-    ///     a: Start ``(x, y, z)`` shared by every segment, or an ``(N, 3)`` array of starts.
-    ///     b: Ends as an ``(N, 3)`` array, in Hammer units.
-    ///     threads: Most threads to use, as for ``is_visible_many``.
-    ///
-    /// Returns:
-    ///     A Boolean ``polars.Series`` named ``occluded``, one value per segment. The complement
-    ///     of ``is_visible_many``.
-    ///
-    /// Raises:
-    ///     ValueError: If a shape is wrong, ``a`` holds neither 1 nor ``N`` points, or
-    ///         ``threads`` is below 1.
-    ///     TypeError: If the points are not float values.
-    ///     RuntimeError: If a pool of ``threads`` threads cannot be created.
+    #[doc = stub_doc!("VisibilityChecker.is_occluded_many")]
     #[pyo3(signature = (a, b, *, threads=None))]
     #[pyo3(text_signature = "($self, a, b, *, threads=None)")]
     fn is_occluded_many(
@@ -2184,33 +1796,7 @@ fn parse_path_weight(weight: &str) -> PyResult<PathWeight> {
     }
 }
 
-/// Read CS2 navigation areas and query directed paths.
-///
-/// Args:
-///     source: CS2 map name or local ``.nav`` path. A ``Path`` is always a file path.
-///     version: awpy-data ClientVersion for a map name. Omit to select the newest cached release;
-///         an empty cache selects the latest release.
-///
-/// Attributes:
-///     path: The loaded navigation file path.
-///     version: Navigation file format version.
-///     sub_version: Navigation file format subversion.
-///     is_analyzed: Whether the file contains analyzed bot-navigation data.
-///     area_count: Number of navigation areas.
-///
-/// Raises:
-///     FileNotFoundError: If the file or map asset is missing.
-///     ValueError: If the navigation file is invalid or a version is combined with a file path.
-///
-/// Notes:
-///     World coordinates use Hammer units, with Z vertical. Missing map assets download through
-///     ``awpy.data``. Keep the mesh for repeated queries. Navigation file versions differ from
-///     awpy-data release versions.
-///
-/// Examples:
-///     >>> from awpy import NavMesh
-///     >>> nav = NavMesh("de_dust2")
-///     >>> route = nav.find_path((-680.0, 1500.0, 0.0), (1200.0, 2400.0, 0.0))
+#[doc = stub_doc!("NavMesh")]
 #[pyclass]
 struct NavMesh {
     nav: Nav,
@@ -2237,12 +1823,7 @@ impl NavMesh {
     #[new]
     #[pyo3(signature = (source, *, version=None))]
     #[pyo3(text_signature = "(source, *, version=None)")]
-    /// Load a CS2 navigation mesh.
-    ///
-    /// Args:
-    ///     source: CS2 map name or local ``.nav`` path. A ``Path`` is always a file path.
-    ///     version: awpy-data ClientVersion for a map name. Omit to select the newest cached
-    ///         release; an empty cache selects the latest release.
+    #[doc = stub_doc!("NavMesh.__init__")]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
@@ -2253,10 +1834,7 @@ impl NavMesh {
         Ok(Self { nav, path })
     }
 
-    /// Describe the loaded Awpy object.
-    ///
-    /// Returns:
-    ///     A short object description.
+    #[doc = stub_doc!("NavMesh.__repr__")]
     fn __repr__(&self) -> String {
         format!(
             "NavMesh(path={:?}, areas={}, version={}.{})",
@@ -2267,10 +1845,7 @@ impl NavMesh {
         )
     }
 
-    /// Count the loaded entries.
-    ///
-    /// Returns:
-    ///     The number of navigation areas.
+    #[doc = stub_doc!("NavMesh.__len__")]
     fn __len__(&self) -> usize {
         self.nav.area_count()
     }
@@ -2299,14 +1874,7 @@ impl NavMesh {
         self.nav.area_count()
     }
 
-    /// Read CS2 navigation area summaries as a Polars table.
-    ///
-    /// Returns:
-    ///     A Polars DataFrame with area ID, hull, flags, corner count, centroid, size, and neighbor
-    ///     count.
-    ///
-    /// Notes:
-    ///     Use ``area(area_id)`` to read polygon corners and connected IDs.
+    #[doc = stub_doc!("NavMesh.areas")]
     #[getter]
     fn areas(&self) -> PyResult<PyDataFrame> {
         let areas = &self.nav.areas;
@@ -2346,13 +1914,7 @@ impl NavMesh {
         Ok(PyDataFrame(df))
     }
 
-    /// Read the complete geometry of one CS2 navigation area.
-    ///
-    /// Args:
-    ///     area_id: Navigation area ID.
-    ///
-    /// Returns:
-    ///     A ``NavArea`` dictionary, or ``None`` if the ID is absent.
+    #[doc = stub_doc!("NavMesh.area")]
     #[pyo3(text_signature = "($self, area_id)")]
     fn area(&self, py: Python<'_>, area_id: u32) -> PyResult<Option<Py<PyDict>>> {
         let Some(a) = self.nav.area(area_id) else {
@@ -2373,44 +1935,19 @@ impl NavMesh {
         Ok(Some(d.unbind()))
     }
 
-    /// Find the CS2 navigation area containing a world point.
-    ///
-    /// Args:
-    ///     point: World ``(x, y, z)`` in Hammer units.
-    ///
-    /// Returns:
-    ///     The area ID, or ``None`` if no area covers the point. Overlapping floors use the area
-    ///     height nearest the point Z.
+    #[doc = stub_doc!("NavMesh.find_area")]
     #[pyo3(text_signature = "($self, point)")]
     fn find_area(&self, point: [f32; 3]) -> Option<u32> {
         self.nav.find_area(point)
     }
 
-    /// List outgoing neighbors of one CS2 navigation area.
-    ///
-    /// Args:
-    ///     area_id: Navigation area ID.
-    ///
-    /// Returns:
-    ///     Distinct directly reachable area IDs.
+    #[doc = stub_doc!("NavMesh.neighbors")]
     #[pyo3(text_signature = "($self, area_id)")]
     fn neighbors(&self, area_id: u32) -> Vec<u32> {
         self.nav.neighbors(area_id)
     }
 
-    /// Find a directed route through the CS2 navigation graph.
-    ///
-    /// Args:
-    ///     start: Start area ID or world ``(x, y, z)`` point.
-    ///     end: End area ID or world ``(x, y, z)`` point.
-    ///     weight: ``distance`` uses 3D centroid distances; ``hops`` uses area count; ``size`` uses
-    ///         adjacent area sizes.
-    ///
-    /// Returns:
-    ///     Area IDs from start through end. Empty if an endpoint has no area or no route exists.
-    ///
-    /// Raises:
-    ///     ValueError: If the weight is unknown.
+    #[doc = stub_doc!("NavMesh.find_path")]
     #[pyo3(signature = (start, end, *, weight="distance"))]
     #[pyo3(text_signature = "($self, start, end, *, weight='distance')")]
     fn find_path(
@@ -2446,33 +1983,7 @@ fn parse_team(side: &str) -> Option<Team> {
     }
 }
 
-/// Estimate CS2 map control from player observations.
-///
-/// Args:
-///     nav: Loaded ``NavMesh``.
-///     players: Living-player tuples ``(x, y, z, side, crouched, blind, yaw)``. Coordinates use
-///         Hammer units. Yaw uses degrees and can be ``None``.
-///     visibility: Collision checker, required by ``raycast`` and ``vision``.
-///     method: ``raycast`` for all-direction sight, ``vision`` for horizontal field of view, or
-///         ``reachability`` for graph travel distance.
-///     smokes: Active ``(x, y, z, radius)`` smoke spheres for both sight models.
-///     fires: Active ``(x, y, z, radius)`` fire spheres for reachability.
-///     detail: Include per-area arrays. Default true.
-///     eye_height: Standing ray origin above the feet; default 64 Hammer units.
-///     crouch_eye_height: Crouched ray origin above the feet; default 46 Hammer units.
-///     target_height: Ray target above the area floor; default 46 Hammer units.
-///     max_distance: Maximum ray distance in Hammer units, or ``None`` for no limit.
-///     contest_margin: Travel-distance difference for contested areas; default 200 Hammer units.
-///     fov: Horizontal field of view in degrees; default 90. Values of 360 or more, or missing yaw,
-///         remove the limit.
-///
-/// Returns:
-///     A dictionary with ``ct_fraction``, ``t_fraction``, ``contested_fraction``,
-///     ``neutral_fraction``, and ``net_control``. Detailed results also contain ``area_ids``,
-///     ``control``, ``ct``, and ``t`` lists.
-///
-/// Raises:
-///     ValueError: If the method is unknown or a sight model has no collision checker.
+#[doc = stub_doc!("compute_map_control")]
 #[pyfunction]
 #[pyo3(signature = (
     nav,
@@ -2816,20 +2327,25 @@ fn resolve_prop(
         "velocity" | "speed" => return ResolvedProp::VelocityMagnitude,
         _ => {}
     }
-    let path = match name {
+    let path = raw_player_path(name);
+    ResolvedProp::Field {
+        pawn: pawn_ser.and_then(|s| s.resolve_field_key(path)),
+        ctrl: ctrl_ser.and_then(|s| s.resolve_field_key(path)),
+    }
+}
+
+fn raw_player_path(name: &str) -> &str {
+    match name {
         "health" | "hp" => "m_iHealth",
         "armor" => "m_ArmorValue",
         "team" | "team_num" => "m_iTeamNum",
         "name" => "m_iszPlayerName",
         "money" => "m_pInGameMoneyServices.m_iAccount",
+        "score" => "m_iScore",
         "velocity_x" | "vx" => "m_vecVelocity.m_vecX",
         "velocity_y" | "vy" => "m_vecVelocity.m_vecY",
         "velocity_z" | "vz" => "m_vecVelocity.m_vecZ",
         other => other,
-    };
-    ResolvedProp::Field {
-        pawn: pawn_ser.and_then(|s| s.resolve_field_key(path)),
-        ctrl: ctrl_ser.and_then(|s| s.resolve_field_key(path)),
     }
 }
 
@@ -2840,7 +2356,6 @@ struct PlayerTickKeys {
     /// Pawn's `m_hController` handle and the controller's `m_steamID`.
     controller: Option<u64>,
     original_controller: Option<u64>,
-    name: Option<u64>,
     steamid: Option<u64>,
     /// Cell index and in-cell offset keys per axis, for computed position.
     cell: [Option<u64>; 3],
@@ -2850,6 +2365,32 @@ struct PlayerTickKeys {
 }
 
 impl PlayerTickKeys {
+    fn property_paths(&self, props: &[String]) -> Vec<(&'static str, Vec<String>)> {
+        let mut pawn = vec!["m_hController".into(), "m_hOriginalController".into()];
+        let mut controller = vec!["m_steamID".into()];
+        for (name, prop) in props.iter().zip(&self.props) {
+            match *prop {
+                ResolvedProp::Position(axis) => {
+                    let axis = ["X", "Y", "Z"][axis];
+                    pawn.extend(
+                        ["m_cell", "m_vec"].map(|field| format!("{ORIGIN_PATH}.{field}{axis}")),
+                    );
+                }
+                ResolvedProp::VelocityMagnitude => pawn.extend(VELOCITY_PATHS.map(str::to_owned)),
+                ResolvedProp::Field { pawn: pk, ctrl: ck } => {
+                    let path = raw_player_path(name);
+                    if pk.is_some() {
+                        pawn.push(path.to_owned());
+                    }
+                    if ck.is_some() {
+                        controller.push(path.to_owned());
+                    }
+                }
+            }
+        }
+        vec![(PLAYER_CLASSES[0], pawn), (PLAYER_CLASSES[1], controller)]
+    }
+
     fn resolve(ctx: &Context, props: &[String]) -> Self {
         let pawn_ser = ctx.serializers().get(PLAYER_CLASSES[0]);
         let ctrl_ser = ctx.serializers().get(PLAYER_CLASSES[1]);
@@ -2861,7 +2402,6 @@ impl PlayerTickKeys {
             controller: pawn_ser.and_then(|s| s.resolve_field_key("m_hController")),
             original_controller: pawn_ser
                 .and_then(|s| s.resolve_field_key("m_hOriginalController")),
-            name: ctrl_ser.and_then(|s| s.resolve_field_key("m_iszPlayerName")),
             steamid: ctrl_ser.and_then(|s| s.resolve_field_key("m_steamID")),
             cell: [axis("m_cellX"), axis("m_cellY"), axis("m_cellZ")],
             offset: [axis("m_vecX"), axis("m_vecY"), axis("m_vecZ")],
@@ -2883,26 +2423,17 @@ fn read_position(pawn: &Entity, cell_key: Option<u64>, off_key: Option<u64>) -> 
     Some(cell_to_world(cell, offset))
 }
 
-/// Keep controller-only properties serial except for the verified name field.
-fn requires_serial_controller(props: &[ResolvedProp], name: Option<u64>) -> bool {
-    props.iter().any(|prop| {
-        matches!(
-            prop,
-            ResolvedProp::Field { pawn: None, ctrl: Some(key) } if Some(*key) != name
-        )
-    })
-}
-
 /// Resolve a current or remembered controller, then the recorded original.
 /// Cache full identities so neither a reused pawn nor controller slot inherits
 /// another player's fields. The original is needed for dead pawns at keyframes.
 #[inline]
-fn tick_controller<'a>(
+fn tick_controller<'a, S: std::hash::BuildHasher>(
     pawn: &Entity,
     entities: &'a EntityContainer,
     current_key: Option<u64>,
     original_key: Option<u64>,
-    remembered: &mut HashMap<EntityId, EntityId>,
+    remembered: &mut HashMap<EntityId, EntityId, S>,
+    on_missing: impl FnOnce(Option<EntityId>),
 ) -> Option<&'a Entity> {
     let resolve = |key| {
         pawn.get_handle(key)
@@ -2922,9 +2453,53 @@ fn tick_controller<'a>(
     {
         return Some(controller);
     }
-    let controller = resolve(original_key)?;
+    let original = resolve(original_key);
+    if !remembered.contains_key(&pawn.id()) {
+        on_missing(original.map(Entity::id));
+    }
+    let controller = original?;
     remembered.insert(pawn.id(), controller.id());
     Some(controller)
+}
+
+/// Decode player rows in tick order, retrying a failed restart from signon.
+fn player_tick_parts(parser: &Parser, props: &[String]) -> Result<Vec<TickSegment>, awpy::Error> {
+    let filter: HashSet<&str> = HashSet::from(PLAYER_CLASSES);
+
+    let ctx = parser.parse_init()?;
+    let keys = PlayerTickKeys::resolve(&ctx, props);
+    let selection = parser.tick_property_filter(keys.property_paths(props))?;
+    let run = |segment: Option<awpy::demo::Segment>| {
+        let (start, end) = segment.unwrap_or((None, i32::MAX));
+        let mut part = PlayerPart::new(props.len());
+        let mut runtime_keys = None;
+        parser.decode_segment_with_properties(start, end, &filter, selection.as_ref(), |ctx| {
+            let k = if selection.is_some() {
+                &keys
+            } else {
+                runtime_keys.get_or_insert_with(|| PlayerTickKeys::resolve(ctx, props))
+            };
+            part.players
+                .visit(ctx.tick(), ctx.entities(), k, &mut part.rows);
+        })?;
+        Ok(part)
+    };
+    let controller = keys
+        .props
+        .iter()
+        .any(|p| matches!(p, ResolvedProp::Field { ctrl: Some(_), .. }));
+    let parts = if let Some(properties) = selection.as_ref().filter(|_| controller) {
+        parser.collect_player_snapshots(
+            &filter,
+            properties,
+            || PlayerPart::new(props.len()),
+            |part, tick, entities| part.players.visit(tick, entities, &keys, &mut part.rows),
+            PlayerPart::continuous,
+        )?
+    } else {
+        parser.map_segments(selection.is_some(), run)?
+    };
+    Ok(parts.into_iter().map(|part| part.rows).collect())
 }
 
 /// One keyframe segment's accumulated tick rows, merged with its peers afterward.
@@ -2935,48 +2510,98 @@ struct TickSegment {
     /// the merge from a global identity→steamid map.
     pawn_ids: Vec<EntityId>,
     /// Steam id seen for each pawn identity anywhere in this segment.
-    identity_steamid: HashMap<EntityId, u64>,
+    identity_steamid: FxHashMap<EntityId, u64>,
     cols: Vec<TickColumn>,
 }
 
-/// Decode one keyframe segment and accumulate one row per player per tick.
-///
-/// A pawn's `m_hController` link is a sticky field CS2 does not re-send every
-/// tick, so when the live lookup misses, the last resolved controller slot is
-/// reused — keeping steamid / name / money populated. Because each segment
-/// cold-restarts at a full packet, a validated original-controller handle also
-/// supplies identity when the current link is absent (see [`Parser::decode_segment`]).
-fn run_tick_segment(
-    parser: &Parser,
-    filter: &HashSet<&str>,
-    props: &[String],
-    start: Option<usize>,
-    end_tick: i32,
-) -> Result<TickSegment, awpy::Error> {
-    let mut seg = TickSegment {
-        ticks: Vec::new(),
-        pawn_ids: Vec::new(),
-        identity_steamid: HashMap::new(),
-        cols: (0..props.len()).map(|_| TickColumn::new()).collect(),
-    };
-    let mut keys: Option<PlayerTickKeys> = None;
-    let mut pawn_to_ctrl: HashMap<EntityId, EntityId> = HashMap::new();
+impl TickSegment {
+    fn new(num_props: usize) -> Self {
+        Self {
+            ticks: Vec::new(),
+            pawn_ids: Vec::new(),
+            identity_steamid: FxHashMap::default(),
+            cols: (0..num_props).map(|_| TickColumn::new()).collect(),
+        }
+    }
+}
 
-    parser.decode_segment(start, end_tick, filter, |ctx| {
-        let k = keys.get_or_insert_with(|| PlayerTickKeys::resolve(ctx, props));
-        for (_, pawn) in ctx.entities().iter() {
+struct PlayerPart {
+    rows: TickSegment,
+    players: TickPlayers,
+}
+
+impl PlayerPart {
+    fn new(num_props: usize) -> Self {
+        Self {
+            rows: TickSegment::new(num_props),
+            players: TickPlayers::default(),
+        }
+    }
+
+    /// Validate each worker's inferred controller links against earlier workers.
+    fn continuous(parts: &[Self]) -> bool {
+        let mut links = FxHashMap::default();
+        parts.windows(2).all(|pair| {
+            let (left, right) = (&pair[0], &pair[1]);
+            links.extend(left.players.pawn_to_ctrl.iter().map(|(&p, &c)| (p, c)));
+            right.players.missing_links.iter().all(|(pawn, inferred)| {
+                links
+                    .get(pawn)
+                    .is_none_or(|prior| Some(prior) == inferred.as_ref())
+            })
+        })
+    }
+}
+
+#[derive(Default)]
+struct TickPlayers {
+    pawn_slots: Option<Vec<i32>>,
+    pawn_to_ctrl: FxHashMap<EntityId, EntityId>,
+    // First fallback used before this worker learned a controller for the pawn.
+    missing_links: FxHashMap<EntityId, Option<EntityId>>,
+}
+
+impl TickPlayers {
+    fn visit(
+        &mut self,
+        tick: i32,
+        entities: &EntityContainer,
+        k: &PlayerTickKeys,
+        seg: &mut TickSegment,
+    ) {
+        let slots = self.pawn_slots.get_or_insert_with(|| {
+            entities
+                .iter()
+                .filter_map(|(i, e)| (e.class_id == k.pawn_id).then_some(i))
+                .collect()
+        });
+        for change in entities.entity_changes() {
+            if change.class_id == k.pawn_id
+                && matches!(
+                    change.kind,
+                    awpy::EntityChangeKind::Created | awpy::EntityChangeKind::Reactivated
+                )
+                && let Err(pos) = slots.binary_search(&change.index)
+            {
+                slots.insert(pos, change.index);
+            }
+        }
+        for pawn in slots.iter().filter_map(|&i| entities.get(i)) {
             if !pawn.active || pawn.class_id != k.pawn_id {
                 continue;
             }
             let pawn_id = pawn.id();
             let controller = tick_controller(
                 pawn,
-                ctx.entities(),
+                entities,
                 k.controller,
                 k.original_controller,
-                &mut pawn_to_ctrl,
+                &mut self.pawn_to_ctrl,
+                |id| {
+                    self.missing_links.entry(pawn_id).or_insert(id);
+                },
             );
-            seg.ticks.push(i64::from(ctx.tick()));
+            seg.ticks.push(i64::from(tick));
             seg.pawn_ids.push(pawn_id);
             if let Some(sid) = controller
                 .and_then(|c| read_field(c, k.steamid))
@@ -3011,9 +2636,7 @@ fn run_tick_segment(
                 }
             }
         }
-    })?;
-
-    Ok(seg)
+    }
 }
 
 /// String values stored while a tick column is built.
@@ -3386,22 +3009,37 @@ mod tests {
         FieldValue::U32(entity.serial * (awpy::ENTITY_HANDLE_INDEX_MASK + 1) + entity.index as u32)
     }
 
-    #[test]
-    fn names_allow_parallel_controller_reads() {
-        let props = [ResolvedProp::Field {
-            pawn: None,
-            ctrl: Some(7),
-        }];
-        assert!(!requires_serial_controller(&props, Some(7)));
+    fn adjacent_parts() -> [PlayerPart; 2] {
+        [(); 2].map(|_| PlayerPart::new(0))
     }
 
     #[test]
-    fn other_controller_fields_keep_serial_reads() {
-        let props = [ResolvedProp::Field {
-            pawn: None,
-            ctrl: Some(8),
-        }];
-        assert!(requires_serial_controller(&props, Some(7)));
+    fn matching_controller_restarts_pass_validation() {
+        assert!(PlayerPart::continuous(&adjacent_parts()));
+    }
+
+    #[test]
+    #[ignore = "requires FURIA-BetBoom Mirage in AWPY_TEST_DEMO and AWPY_TICK_SEGMENTS=4"]
+    fn score_uses_all_four_verified_mirage_segments() {
+        let path = PathBuf::from(std::env::var_os("AWPY_TEST_DEMO").unwrap());
+        let parser = Parser::from_file(&path).unwrap();
+        assert_eq!(
+            player_tick_parts(&parser, &["score".into()]).unwrap().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn a_sticky_link_from_an_earlier_segment_rejects_a_conflicting_original() {
+        let [mut left, middle] = adjacent_parts();
+        let [_, mut right] = adjacent_parts();
+        let pawn = EntityId::new(8, 1);
+        left.players.pawn_to_ctrl.insert(pawn, EntityId::new(2, 1));
+        right
+            .players
+            .missing_links
+            .insert(pawn, Some(EntityId::new(3, 1)));
+        assert!(!PlayerPart::continuous(&[left, middle, right]));
     }
 
     #[test]
@@ -3414,7 +3052,14 @@ mod tests {
         pawn.fields.insert(1, handle(&original));
         entities.insert(current).unwrap();
         entities.insert(original).unwrap();
-        let controller = tick_controller(&pawn, &entities, Some(0), Some(1), &mut HashMap::new());
+        let controller = tick_controller(
+            &pawn,
+            &entities,
+            Some(0),
+            Some(1),
+            &mut HashMap::new(),
+            |_| {},
+        );
         assert_eq!(controller.unwrap().index, 1);
     }
 
@@ -3425,7 +3070,14 @@ mod tests {
         let mut pawn = identity_entity(2, 1, PLAYER_CLASSES[0]);
         pawn.fields.insert(1, handle(&original));
         entities.insert(original).unwrap();
-        let controller = tick_controller(&pawn, &entities, Some(0), Some(1), &mut HashMap::new());
+        let controller = tick_controller(
+            &pawn,
+            &entities,
+            Some(0),
+            Some(1),
+            &mut HashMap::new(),
+            |_| {},
+        );
         assert_eq!(controller.unwrap().id(), EntityId::new(1, 1));
     }
 
@@ -3437,7 +3089,7 @@ mod tests {
             .unwrap();
         let pawn = identity_entity(2, 1, PLAYER_CLASSES[0]);
         let mut remembered = HashMap::from([(pawn.id(), EntityId::new(1, 1))]);
-        let controller = tick_controller(&pawn, &entities, None, None, &mut remembered);
+        let controller = tick_controller(&pawn, &entities, None, None, &mut remembered, |_| {});
         assert_eq!(controller.unwrap().id(), EntityId::new(1, 1));
     }
 
@@ -3451,7 +3103,9 @@ mod tests {
             .insert(identity_entity(1, 2, PLAYER_CLASSES[1]))
             .unwrap();
         let mut remembered = HashMap::from([(pawn.id(), old.id())]);
-        assert!(tick_controller(&pawn, &entities, None, Some(1), &mut remembered).is_none());
+        assert!(
+            tick_controller(&pawn, &entities, None, Some(1), &mut remembered, |_| {}).is_none()
+        );
     }
 
     #[test]
@@ -3461,7 +3115,9 @@ mod tests {
         let mut pawn = identity_entity(2, 1, PLAYER_CLASSES[0]);
         pawn.fields.insert(1, handle(&wrong));
         entities.insert(wrong).unwrap();
-        assert!(tick_controller(&pawn, &entities, None, Some(1), &mut HashMap::new()).is_none());
+        assert!(
+            tick_controller(&pawn, &entities, None, Some(1), &mut HashMap::new(), |_| {}).is_none()
+        );
     }
 
     #[test]
@@ -3472,7 +3128,7 @@ mod tests {
             .unwrap();
         let pawn = identity_entity(2, 2, PLAYER_CLASSES[0]);
         let mut remembered = HashMap::from([(EntityId::new(2, 1), EntityId::new(1, 1))]);
-        assert!(tick_controller(&pawn, &entities, None, None, &mut remembered).is_none());
+        assert!(tick_controller(&pawn, &entities, None, None, &mut remembered, |_| {}).is_none());
     }
 
     #[test]
@@ -3500,6 +3156,16 @@ mod tests {
 
 #[pymodule]
 fn _awpy(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let guns = awpy::weapons::weapon_classes()
+        .filter_map(awpy::weapon_info)
+        .filter(|info| {
+            matches!(
+                info.slot,
+                awpy::WeaponSlot::Primary | awpy::WeaponSlot::Secondary
+            )
+        })
+        .map(|info| info.name);
+    m.add("WEAPONS", PyTuple::new(m.py(), guns.collect::<Vec<_>>())?)?;
     m.add_class::<Demo>()?;
     m.add_class::<Events>()?;
     m.add_class::<VisibilityChecker>()?;

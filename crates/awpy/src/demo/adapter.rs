@@ -81,6 +81,7 @@ pub(super) struct Cs2Adapter {
     descriptors: HashMap<i32, EventDescriptor>,
     pub(super) tick_events: Vec<GameEvent>,
     pub(super) metadata_only: bool,
+    pub(super) use_update_lengths: bool,
     pub(super) metadata_updates: Vec<MetadataUpdate>,
     pub(super) class_schema_changed: bool,
     metadata_seed: Option<Vec<MetadataUpdate>>,
@@ -166,15 +167,16 @@ impl DemoAdapter for Cs2Adapter {
 }
 
 impl CheckpointAdapter for Cs2Adapter {
-    type Checkpoint = HashMap<i32, EventDescriptor>;
+    type Checkpoint = (HashMap<i32, EventDescriptor>, bool);
 
     fn checkpoint(&self) -> Self::Checkpoint {
-        self.descriptors.clone()
+        (self.descriptors.clone(), self.use_update_lengths)
     }
 
     fn from_checkpoint(checkpoint: &Self::Checkpoint) -> Self {
         Self {
-            descriptors: checkpoint.clone(),
+            descriptors: checkpoint.0.clone(),
+            use_update_lengths: checkpoint.1,
             ..Self::default()
         }
     }
@@ -293,9 +295,9 @@ impl Cs2Adapter {
                 continue;
             }
 
-            // Metadata preparation skips entity payloads entirely: it does not
-            // decode or allocate field values for a serial preparation pass.
-            if self.metadata_only && message_type == svc::PACKET_ENTITIES {
+            if message_type == svc::PACKET_ENTITIES
+                && (self.metadata_only || context.skip_entity_payload())
+            {
                 continue;
             }
             let payload = if let Some(payload) = message.payload() {
@@ -329,11 +331,17 @@ impl Cs2Adapter {
                 }
                 svc::PACKET_ENTITIES => {
                     let message = CsvcMsgPacketEntities::decode(payload)?;
-                    context.apply_packet_entities(PacketEntities::new(
+                    let mut entities = PacketEntities::new(
                         message.updated_entries.unwrap_or_default(),
                         message.entity_data.as_deref().unwrap_or_default(),
                         message.has_pvs_vis_bits_deprecated.unwrap_or_default(),
-                    ))?;
+                    );
+                    if self.use_update_lengths {
+                        entities = entities.with_update_lengths(
+                            message.serialized_entities.as_deref().unwrap_or_default(),
+                        );
+                    }
+                    context.apply_packet_entities(entities)?;
                 }
                 ge::SOURCE1_LEGACY_GAME_EVENT_LIST => {
                     let message = CMsgSource1LegacyGameEventList::decode(payload)?;

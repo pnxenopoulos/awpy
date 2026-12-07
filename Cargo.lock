@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "awpy-proto"
-version = "0.2.11228971+2000943"
+version = "0.2.11288028+2000951"
 dependencies = [
  "bytes",
  "prost",
@@ -266,6 +266,7 @@ dependencies = [
  "pyo3",
  "pyo3-polars",
  "rayon",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -1709,9 +1710,9 @@ dependencies = [
 
 [[package]]
 name = "pbdems2"
-version = "0.4.2"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5edd8033ec938867600aaae9d8abab89b507f7cad04b2af122fc1ea9bd032033"
+checksum = "0eea198fa1fe7ac7e38ed5fa4bbed877a6300be852dd102f8b8f70a1b2b69e74"
 dependencies = [
  "rustc-hash",
  "serde",

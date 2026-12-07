@@ -113,5 +113,6 @@ alive players. Peak RSS includes imports and resident mapped input.
 
 The comparison script's `ticks` case requests names; `ticks-pawn` omits them.
 Both retain all player rows, including dead players. Awpy 3.1 supports parallel
-decoding for both cases. Other controller-only fields still use serial decoding.
+decoding for both cases. See the [tick query documentation](../docs/datasets.md)
+for how Awpy verifies controller fields at keyframe boundaries.
 The original Awpy 3.1 baseline used serial decoding for names.

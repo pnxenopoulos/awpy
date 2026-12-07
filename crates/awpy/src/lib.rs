@@ -98,6 +98,7 @@ pub use map_control::{
     raycast_control, reachability_control, vision_control,
 };
 pub use nav::{Nav, NavArea, PathWeight};
+pub use pbdems2::PropertyFilter;
 pub use position::{CELL_BITS, CELL_SIZE, WORLD_HALF, cell_to_world};
 pub use round_end_reasons::{all_round_end_reasons, round_end_reason_name};
 pub use stats::PlayerStats;

@@ -4,15 +4,11 @@ use anyhow::Result;
 use colored::Colorize;
 
 pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
-    let parser = super::open_demo(file)?;
-    let kills = parser.kills()?;
+    let kills = super::open_demo(file)?.kills()?;
+    super::print_rows(&kills, limit, json, "kills", print_table)
+}
 
-    let shown = super::limited(&kills, limit);
-
-    if json {
-        return super::print_json(&shown);
-    }
-
+fn print_table(shown: &[awpy::Kill]) {
     println!(
         "{:<8} {:<18} {:<18} {:<16} {:<8} {:<12} {}",
         "Tick".bold(),
@@ -50,7 +46,4 @@ pub fn run(file: &Path, limit: Option<usize>, json: bool) -> Result<()> {
             k.hitgroup_name,
         );
     }
-
-    super::print_total("kills", kills.len(), shown.len());
-    Ok(())
 }

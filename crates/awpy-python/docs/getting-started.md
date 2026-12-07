@@ -1,18 +1,13 @@
-# Get started with Awpy
+---
+description: Open a Counter-Strike 2 .dem with Awpy, extract kills and player positions, and check your results against a downloadable Mirage replay.
+---
 
-```python
-from awpy import Demo
+# How to parse a CS2 demo file in Python
 
-demo = Demo("match.dem")
-demo.load("kills", "damages", "shots")
-print(demo.header["map_name"])
-print(demo.stats.select("name", "kills", "deaths", "assists", "adr", "kast"))
-print(demo.snapshots(seconds=1.0))
-```
-
-Awpy reads Counter-Strike 2 (CS2) Source 2 `.dem` recordings.
-Its Rust parser returns Polars DataFrames through the Python API.
-Replace `match.dem` with a local replay. The older CS:GO format is not supported.
+A Counter-Strike 2 demo (`.dem`) records game events and changes to the match
+state. Awpy decodes Valve’s Source 2 replay format so you can query a kill by
+tick, identify both players, and see which weapon was used. Older CS:GO demos
+use a different format. See the [Source 2 file format guide](https://docs.rs/pbdems2/latest/pbdems2/guide/file_structure/index.html).
 
 <a id="install"></a>
 
@@ -33,20 +28,31 @@ Linux, macOS, and Windows. A wheel installation does not need Rust.
 
 Download recordings from the CS2 match history, a tournament match page, or
 your match platform. CS2 stores downloaded recordings in
-`Counter-Strike Global Offensive/game/csgo/replays/`.
+`Counter-Strike Global Offensive/game/csgo/replays/`. If your download is an
+archive, extract the `.dem` file first. To reproduce the output below, download
+`hltv-de_mirage-2394170.dem` from the [B8–Vitality Mirage fixture](https://github.com/pnxenopoulos/awpy-fixtures/releases/tag/hltv-de_mirage-2394170).
 
 <a id="open-a-demo"></a>
 
-## Open CS2 files with Awpy Demo
+## Extract kills from a CS2 replay
+
+Pass the path to your local `.dem` file. Each row of `demo.kills` describes one
+recorded death. The `tick` identifies when it happened.
 
 ```python
-from pathlib import Path
 from awpy import Demo
 
-demo = Demo(Path("match.dem"))
-print(demo.header)
-print(demo.tick_rate)
+demo = Demo("hltv-de_mirage-2394170.dem")
+print(demo.header["map_name"])
+print(demo.kills.select("tick", "attacker_name", "victim_name", "weapon").head(2))
 ```
+
+The B8–Vitality replay reports `de_mirage` and these first two kills.
+
+| tick | attacker_name | victim_name | weapon |
+| ---: | --- | --- | --- |
+| 2639 | flameZ | alex666 | usp_silencer |
+| 2696 | ZywOo | esenthial | elite |
 
 Single-file construction maps the file and checks its header. A missing file
 raises `FileNotFoundError`. Invalid data raises `InvalidDemoError`.
@@ -55,6 +61,8 @@ Later decoding can also fail for an incomplete or corrupt recording.
 <a id="the-datasets"></a>
 
 ## Read Awpy datasets with Polars
+
+Replace `match.dem` in the following examples with the path to your replay.
 
 ```python
 import polars as pl

@@ -43,6 +43,18 @@ impl Parser {
         self.prepared()?.session(DemoParser::new(self.data())?)
     }
 
+    fn session_with_properties(
+        &self,
+        properties: Option<&PropertyFilter>,
+    ) -> Result<PlaybackSession<'_, '_, Cs2Adapter>> {
+        match properties {
+            Some(properties) => self
+                .prepared()?
+                .session_with_properties(DemoParser::new(self.data())?, properties.clone()),
+            None => self.session(),
+        }
+    }
+
     /// Parse send tables from the signon stream.
     pub fn parse_send_tables(&self) -> Result<SerializerContainer> {
         Ok(self.prepared()?.initial_state().serializers().clone())
@@ -72,6 +84,20 @@ impl Parser {
         Ok(())
     }
 
+    /// Replay every entity while materializing only the selected properties.
+    pub fn run_to_end_with_properties<F>(
+        &self,
+        properties: Option<&PropertyFilter>,
+        on_tick: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Context),
+    {
+        self.session_with_properties(properties)?
+            .run_to_end(on_tick)?;
+        Ok(())
+    }
+
     /// Parse the entire demo while materializing only selected entity classes.
     pub fn run_to_end_filtered<F>(&self, class_filter: &HashSet<&str>, on_tick: F) -> Result<()>
     where
@@ -79,6 +105,25 @@ impl Parser {
     {
         self.session()?.run_to_end_filtered(class_filter, on_tick)?;
         Ok(())
+    }
+
+    /// Collect one class in tick order, skipping other updates by their wire lengths.
+    pub(crate) fn collect_class<T: Default>(
+        &self,
+        class: &str,
+        observe: impl Fn(&mut T, &Context),
+    ) -> Result<T> {
+        let classes = HashSet::from([class]);
+        let collect = |use_update_lengths| -> Result<T> {
+            let mut session = self.session()?;
+            session.adapter_mut().use_update_lengths = use_update_lengths;
+            let mut state = T::default();
+            session.run_to_end_filtered(&classes, |ctx| observe(&mut state, ctx))?;
+            Ok(state)
+        };
+        // Missing lengths are handled per packet. If a length table is malformed,
+        // retry from signon with a fresh collector and the ordinary field decoder.
+        collect(true).or_else(|_| collect(false))
     }
 
     /// Parse entities and game events in one filtered pass.
@@ -126,6 +171,17 @@ impl Parser {
             .then(|| PropertyFilter::new(prepared.initial_state().serializers(), classes)))
     }
 
+    /// Compile the fields needed by a tick query. Recordings with a later
+    /// schema change use ordinary decoding so a packed key cannot go stale.
+    pub fn tick_property_filter(
+        &self,
+        classes: Vec<(&str, Vec<String>)>,
+    ) -> Result<Option<PropertyFilter>> {
+        let prepared = self.prepared()?;
+        Ok((!prepared.index().has_schema_changes())
+            .then(|| PropertyFilter::for_query(prepared.initial_state().serializers(), classes)))
+    }
+
     /// Record metadata and combat events in source order while skipping entity payloads.
     pub(crate) fn combat_bootstrap(&self) -> Result<&CombatBootstrap> {
         self.combat_bootstrap.get_or_try_init(|| {
@@ -161,12 +217,7 @@ impl Parser {
     where
         F: FnMut(&Context, &[GameEvent]),
     {
-        let mut session = match properties {
-            Some(properties) => self
-                .prepared()?
-                .session_with_properties(DemoParser::new(self.data())?, properties.clone())?,
-            None => self.session()?,
-        };
+        let mut session = self.session_with_properties(properties)?;
         let Some((start, end_tick)) = segment else {
             session
                 .adapter_mut()
@@ -230,13 +281,106 @@ impl Parser {
     where
         F: FnMut(&Context),
     {
-        self.session()?.decode_segment(
+        self.decode_segment_with_properties(start, end_tick, class_filter, None, on_tick)
+    }
+
+    /// Decode a segment with a schema-bound property selection and class filter.
+    pub fn decode_segment_with_properties<F>(
+        &self,
+        start: Option<usize>,
+        end_tick: i32,
+        class_filter: &HashSet<&str>,
+        properties: Option<&PropertyFilter>,
+        on_tick: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Context),
+    {
+        let mut session = self.session_with_properties(properties)?;
+        session.adapter_mut().use_update_lengths = properties.is_some();
+        session.decode_segment(
             start.map(|offset| offset + HEADER_SIZE),
             end_tick,
             class_filter,
             on_tick,
         )?;
         Ok(())
+    }
+
+    /// Decode a candidate restart with the exact string tables and tick interval
+    /// preceding its full packet. The caller checks the projected entity state
+    /// against the preceding segment before accepting the rows.
+    pub fn decode_player_restart(
+        &self,
+        start: Option<usize>,
+        end: i32,
+        classes: &HashSet<&str>,
+        properties: &PropertyFilter,
+        on_tick: impl FnMut(&Context),
+    ) -> Result<()> {
+        let mut session = self.session_with_properties(Some(properties))?;
+        let start = start
+            .map(|offset| {
+                offset
+                    .checked_add(HEADER_SIZE)
+                    .ok_or_else(|| crate::error::Error::Parse {
+                        context: "keyframe offset exceeds demo address space".into(),
+                    })
+            })
+            .transpose()?;
+        if let Some(offset) = start {
+            let plan = self.prepared()?.segment_plan(segment_budget());
+            session
+                .restore_cached_keyframe(offset, plan.iter().filter_map(|s| s.start_offset()))?;
+        }
+        session.adapter_mut().use_update_lengths = true;
+        session.decode_segment(start, end, classes, on_tick)?;
+        Ok(())
+    }
+
+    /// Collect projected rows with one overlapping tick per boundary. Workers
+    /// record metadata dependencies as they decode. Replay only the recorded
+    /// commands from signon and return None if any worker used different inputs.
+    /// The caller verifies the overlapping entity and consumer state.
+    pub fn collect_player_restarts<T: Send>(
+        &self,
+        classes: &HashSet<&str>,
+        properties: &PropertyFilter,
+        new_part: impl Fn() -> T + Sync,
+        collect: impl Fn(&mut T, &Context, Segment) + Sync,
+    ) -> Result<Option<Vec<T>>> {
+        let mut session = self.session_with_properties(Some(properties))?;
+        session.adapter_mut().use_update_lengths = true;
+        session.try_audited_segments(
+            segment_budget(),
+            classes,
+            new_part,
+            |rows, state, segment| {
+                collect(
+                    rows,
+                    state,
+                    (
+                        segment.start_offset().map(|o| o - HEADER_SIZE),
+                        segment.end_tick(),
+                    ),
+                );
+            },
+        )
+    }
+
+    /// Collect projected player snapshots, checking decoder state and player-specific
+    /// continuity at keyframes. A failed check reruns the collection from signon.
+    pub fn collect_player_snapshots<T: Send>(
+        &self,
+        classes: &HashSet<&str>,
+        properties: &PropertyFilter,
+        new: impl Fn() -> T + Sync,
+        visit: impl Fn(&mut T, i32, &crate::entity::EntityContainer) + Sync,
+        continuous: impl Fn(&[T]) -> bool,
+    ) -> Result<Vec<T>> {
+        let mut session = self.session_with_properties(Some(properties))?;
+        session.adapter_mut().use_update_lengths = true;
+        session.collect_entity_snapshots(segment_budget(), classes, new, visit, continuous)
     }
 
     /// Run `f` across keyframe segments on scoped threads and return the
@@ -255,22 +399,15 @@ impl Parser {
         if budget <= 1 {
             return Ok(vec![f(None)?]);
         }
-        let plan = self.prepared()?.segment_plan(budget);
-        let f = &f;
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = plan
-                .iter()
-                .map(|segment| {
-                    let start = segment.start_offset().map(|offset| offset - HEADER_SIZE);
-                    let end_tick = segment.end_tick();
-                    scope.spawn(move || f(Some((start, end_tick))))
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| worker.join().expect("segment worker panicked"))
-                .collect()
-        })
+        self.prepared()?
+            .map_segments(budget, |s| {
+                f(Some((
+                    s.start_offset().map(|o| o - HEADER_SIZE),
+                    s.end_tick(),
+                )))
+            })
+            .into_iter()
+            .collect()
     }
 }
 
@@ -316,20 +453,26 @@ mod tests {
     }
 
     fn packet(kind: u32, body: &[u8]) -> Vec<u8> {
-        // A `ubitvar` message type: a 2-bit width tag over the low nibble, then the rest.
-        let (tag, extra) = match kind {
-            0..16 => (0, 0),
-            16..256 => (16, 4),
-            256..4096 => (32, 8),
-            _ => (48, 28),
-        };
+        packet_messages(&[(kind, body)])
+    }
+
+    fn packet_messages(messages: &[(u32, &[u8])]) -> Vec<u8> {
         let mut bits = Vec::new();
-        write_bits(&mut bits, u64::from((kind & 15) | tag), 6);
-        write_bits(&mut bits, u64::from(kind >> 4), extra);
-        let mut length = Vec::new();
-        varint(body.len() as u64, &mut length);
-        for &byte in length.iter().chain(body) {
-            write_bits(&mut bits, u64::from(byte), 8);
+        for &(kind, body) in messages {
+            // A `ubitvar` message type: a 2-bit width tag over the low nibble, then the rest.
+            let (tag, extra) = match kind {
+                0..16 => (0, 0),
+                16..256 => (16, 4),
+                256..4096 => (32, 8),
+                _ => (48, 28),
+            };
+            write_bits(&mut bits, u64::from((kind & 15) | tag), 6);
+            write_bits(&mut bits, u64::from(kind >> 4), extra);
+            let mut length = Vec::new();
+            varint(body.len() as u64, &mut length);
+            for &byte in length.iter().chain(body) {
+                write_bits(&mut bits, u64::from(byte), 8);
+            }
         }
         CDemoPacket {
             data: Some(pack_bits(&bits)),
@@ -369,7 +512,14 @@ mod tests {
             &mut bytes,
             EDemoCommands::DemClassInfo as i32,
             -1,
-            &CDemoClassInfo::default().encode_to_vec(),
+            &CDemoClassInfo {
+                classes: vec![awpy_proto::proto::c_demo_class_info::ClassT {
+                    class_id: Some(12),
+                    network_name: Some("CTest".into()),
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec(),
         );
         let descriptors = CMsgSource1LegacyGameEventList {
             descriptors: vec![DescriptorT {
@@ -481,6 +631,85 @@ mod tests {
                 .instance_baseline(12)
                 .map(<[u8]>::to_vec);
         });
+        assert_eq!(baseline, Some(vec![171]));
+    }
+
+    #[test]
+    fn sparse_verification_rejects_a_baseline_missing_after_a_cold_restart() {
+        let mut bytes = fixture(false).data().to_vec();
+        bytes.truncate(bytes.len() - 3);
+        // An entity message observes the baseline without changing any player
+        // rows. The late table update is visible only to the continuous worker.
+        command(
+            &mut bytes,
+            dem::PACKET,
+            31,
+            &packet(svc::PACKET_ENTITIES, &[]),
+        );
+        command(&mut bytes, dem::STOP, 32, &[]);
+        let parser = Parser::from_bytes(bytes);
+        let collect = |workers| {
+            parser
+                .session()
+                .unwrap()
+                .try_audited_segments(workers, &HashSet::from(["CTest"]), || (), |_, _, _| {})
+                .unwrap()
+        };
+        assert!(collect(1).is_some());
+        assert!(collect(4).is_none());
+    }
+
+    #[test]
+    fn sparse_verification_distinguishes_entity_reads_within_one_command() {
+        use awpy_proto::proto::CsvcMsgServerInfo;
+        let mut bytes = fixture(false).data().to_vec();
+        bytes.truncate(bytes.len() - 3);
+        let timing = CsvcMsgServerInfo {
+            tick_interval: Some(1.0 / 128.0),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        command(
+            &mut bytes,
+            dem::PACKET,
+            31,
+            &packet_messages(&[
+                (svc::PACKET_ENTITIES, &[]),
+                (svc::SERVER_INFO, &timing),
+                (svc::PACKET_ENTITIES, &[]),
+            ]),
+        );
+        command(&mut bytes, dem::STOP, 32, &[]);
+        let parser = Parser::from_bytes(bytes);
+        let parts = parser
+            .session()
+            .unwrap()
+            .try_audited_segments(4, &HashSet::new(), || (), |_, _, _| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(parts.len(), 4);
+    }
+
+    #[test]
+    fn player_restarts_restore_a_baseline_created_after_signon() {
+        let parser = fixture(false);
+        let start = parser.full_packet_offsets().unwrap()[1].0;
+        let properties = parser.tick_property_filter(Vec::new()).unwrap().unwrap();
+        let mut baseline = None;
+        parser
+            .decode_player_restart(
+                Some(start),
+                i32::MAX,
+                &HashSet::new(),
+                &properties,
+                |state| {
+                    baseline = state
+                        .string_tables()
+                        .instance_baseline(12)
+                        .map(<[u8]>::to_vec);
+                },
+            )
+            .unwrap();
         assert_eq!(baseline, Some(vec![171]));
     }
 

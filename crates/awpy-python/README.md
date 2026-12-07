@@ -1,18 +1,16 @@
-# Awpy for Python
+# Awpy — Counter-Strike 2 demo parsing in Python
+
+Read a CS2 `.dem` replay into Polars DataFrames with Awpy’s Rust-backed Python
+API. Extract round winners, kills, and player positions, then export the tables
+to Parquet or plot them on a map. [Parse your first CS2 demo](https://awpy.readthedocs.io/en/latest/getting-started.html).
 
 ```python
 from awpy import Demo
 
 demo = Demo("match.dem")
-demo.load("kills", "damages", "shots")
-print(demo.header["map_name"])
+print(demo.rounds.select("round_num", "winner_side", "reason_name"))
 print(demo.stats.select("name", "kills", "deaths", "assists", "adr", "kast"))
-print(demo.snapshots(seconds=1.0))
 ```
-
-Awpy parses Counter-Strike 2 (CS2) Source 2 demos with a Rust core.
-The Python API uses PyO3 and returns typed Polars DataFrames.
-Use Polars for filters, joins, and Apache Parquet output. Use matplotlib for plots.
 
 ## Install Awpy for Python
 
