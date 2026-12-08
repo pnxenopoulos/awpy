@@ -2,6 +2,8 @@
 
 ## 3.5.0
 
+- Awpy requires `serde_json` 1.0.157 or later to fix three errors in JSON parsing.
+
 - An encounter can continue when a player joins, leaves, or dies.
   The default contact gap is 1.5 seconds. Fire from both opponents can connect two hits across a longer gap.
 - An encounter can include several kills. Awpy keeps a trade kill and the earlier kill in the same encounter.
