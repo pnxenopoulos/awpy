@@ -107,13 +107,60 @@ point is resolved with `find_area` first), and returns the list of area ids from
 `start` to `end` inclusive — or an empty list if either endpoint maps to no area
 or no route connects them. Connections are directional, matching the mesh.
 
-Edges can be weighted three ways:
+Routes can cross polygon edges and use ladders. An area can lead up or down a ladder
+when the map records that direction. Each area at the opposite end is a possible exit.
+`neighbors()` includes these exits. With `weight="distance"`, a ladder connection uses
+the 3D distance between area centers.
+
+Select a route weight with `weight`.
 
 ```python
 nav.find_path(start, end, weight="distance")  # default: 3D distance between centroids
 nav.find_path(start, end, weight="hops")      # fewest areas
 nav.find_path(start, end, weight="size")      # sum of area sizes; routes away from large areas
+nav.find_path(start, end, weight="travel_time")  # least estimated time
+seconds = nav.travel_time(start, end)
 ```
+
+### Estimate travel time
+
+`travel_time` measures travel between area centers. It returns zero for two points
+in the same area and `None` when a route or an endpoint is missing.
+The model uses 250 Hammer units per second for running, 130 for walking, 85 for
+crouching or crawling, and 200 on a ladder. For a ground connection, each area
+accounts for half of the distance. Nav formats 35 and 36 identify areas that
+require a lower speed. Older formats use running speed on the ground.
+Ladder times include the approach, climb, and exit when the file contains ladder geometry.
+These estimates assume constant speed and static map conditions.
+
+### Include jump connections
+
+```python
+nav = NavMesh("de_mirage", jumps=True)
+route = nav.find_path(869, 1074, weight="travel_time")
+jumps = nav.jump_connections(869)
+```
+
+Awpy tests each direction separately. It samples takeoff and landing positions
+inside nearby areas, checks floor support, and checks a standing player's full
+width and height along the flight path. It skips existing connections and
+continuous walkable ground. At full running speed, a level jump can cover up to
+189 Hammer units. The maximum rise is 57 units. The model limits drops to 128 units.
+It covers standing jumps on static world geometry. Crouch jumps, boosts, movable
+props, and changes to breakable surfaces are outside this model.
+
+Each jump record gives the target area, takeoff and landing positions, flight time
+(`airtime`), and time between area centers (`seconds`). Reuse the mesh after construction.
+For a map name, jump inference requires an awpy-data release with `movement.zip`.
+For a local file such as `de_mirage.nav`, put `de_mirage.movement` from the same
+game build in the same directory. Leave `jumps` at its default of `False` to use
+only the connections in the nav file.
+
+On Mirage build `2000952`, areas 869 and 1074 are in Palace Alley.
+The estimated route takes 5.70 seconds with the map connections and
+0.80 seconds with the direct jump. The jump includes 0.686 seconds in the air.
+In round 4 of B8–Vitality, s1zzi crossed the same two areas in a jump.
+The demo shows 44 ticks (0.688 seconds) from tick 33283 to tick 33327.
 
 Draw a route with {func}`awpy.plot.nav`:
 
@@ -133,11 +180,13 @@ Use `highlight=` to draw a route or another set of area IDs.
 
 | Member | Type | Description |
 | --- | --- | --- |
-| `NavMesh(source, *, version=None)` | | Load a map's nav (or a `.nav` file). Raises `FileNotFoundError` / `ValueError`. |
+| `NavMesh(source, *, version=None, jumps=False)` | | Load a map name or a local `.nav` file. |
 | `areas` | `polars.DataFrame` | One row per area (see above). |
 | `area(area_id)` | `dict \| None` | Full detail for one area, including `corners` and `connections`. |
 | `find_area(point)` | `int \| None` | Area containing an `(x, y, z)` point. |
 | `neighbors(area_id)` | `list[int]` | Distinct areas reachable directly. |
+| `jump_connections(area_id)` | `list[JumpConnection]` | Inferred outgoing jumps. |
+| `travel_time(start, end)` | `float \| None` | Estimated seconds on the fastest route. |
 | `find_path(start, end, *, weight="distance")` | `list[int]` | Shortest area path; endpoints are ids or points. |
 | `version` / `sub_version` | `int` | Nav-mesh format version (CS2 ships 36). |
 | `is_analyzed` | `bool` | Whether bot-navigation data was generated. |
@@ -167,3 +216,28 @@ kills = demo.kills.with_columns(
 ```
 
 See {doc}`visibility` for assets and cache management.
+
+(map-callouts)=
+## Find the place name at a position
+
+`Callouts` uses the named volumes in the CS2 map. It preserves each in-game name, including its capitalization.
+Supply a world position in Hammer units.
+
+```python
+from awpy import Callouts
+
+places = Callouts("de_anubis")
+print(places.place_name((-125, 416, 64)))  # Bridge
+
+boxes = {"Bridge corner": ((-130, 410, 60), (-120, 420, 70))}
+places = Callouts("de_anubis", boxes=boxes)
+print(places.place_name((-125, 416, 64)))   # Bridge corner
+print(places.place_name((264, 176, -125)))  # Canal
+```
+
+Each box has a minimum corner and a maximum corner in X, Y, Z order. Its faces count as inside.
+The first matching custom box takes priority. Outside the custom boxes, Awpy tests the in-game volumes in map order.
+The result is `None` outside all volumes. Use `Callouts(boxes=boxes)` to use only your boxes.
+
+Reuse the same `Callouts` object for multiple positions. The first lookup that needs in-game names loads `callouts.json` from awpy-data.
+Use `version=` to select a CS2 ClientVersion. Older asset releases can lack this file.

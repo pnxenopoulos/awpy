@@ -80,59 +80,67 @@ Round events are not required. Overtime rounds are included.
 demo.rounds.group_by("winner_side").len()
 ```
 
+(encounter-search)=
 ## Find encounters
 
-`awpy.encounters.find(demo)` and `demo.encounters()` run the same search.
-Both return two Polars DataFrames. Join them on `encounter_id`, which starts
-at 1 and is unique within the returned pair of tables.
+`demo.encounters()` and `awpy.encounters.find(demo)` return the same two Polars tables.
+Each encounter has an ID. IDs start at 1 for each search.
+This example selects the participants in encounters with a trade kill.
 
 ```python
 import polars as pl
 from awpy import Demo
 
 demo = Demo("match.dem")
-encounters, encounter_players = demo.encounters(max_gap_seconds=1.0)
-nonlethal_groups = encounters.filter((pl.col("n_players") > 2) & (pl.col("kills") == 0))
-participants = encounter_players.join(nonlethal_groups, on="encounter_id", how="semi")
+encounters, encounter_players = demo.encounters()
+trades = encounters.filter(pl.col("trades") > 0)
+participants = encounter_players.join(trades, on="encounter_id", how="semi")
 ```
 
-Each opposing pair stays engaged for up to `max_gap_seconds` after recorded
-enemy damage or a kill (default 1 second, rounded to the nearest
-tick). A gap of zero groups only contacts on the same tick. The detector groups
-players connected by these contacts. It applies all contacts on a tick together.
-When C starts fighting B during an A–B exchange, subsequent evidence belongs
-to a new A–B–C encounter. Independent fights can overlap. A player's death
-closes their encounter after recording that tick. A living target can take
-part without firing. Searches use completed rounds from freeze end through
-the deciding tick. Melee and utility damage can establish a fight while both
-players are alive. Team damage and lingering damage from a dead thrower do
-not establish contacts.
+By default, a contact occurs when one living opponent damages or kills another.
+Melee and utility damage count. Awpy checks contacts from the end of freeze time
+through the tick that decides the round. An encounter can last one tick.
 
-To include attempts where every bullet misses, pass e.g.
-`demo.encounters(aim_tolerance_degrees=3.0)`. The angle must be greater than
-zero and at most 90 degrees. On a fire tick with no confirmed
-firearm hit by that shooter, Awpy checks living enemies against the shooter's
-aim. Exactly one enemy's estimated eye position must be within the specified
-angle and have a clear line through static map geometry. This mode needs the
-map's collision mesh. Smoke, recoil, spread, and player intent can affect the
-estimate. The default uses recorded contacts only.
+- **Participants.** Two opponents stay in contact for `max_gap_seconds` (default 1.5 seconds).
+  Other players can join or leave the encounter. Separate encounters can occur at the same time.
+  If active groups join or split, new contacts start new groups.
+- **Kills.** Surviving opponents can continue the encounter after a kill.
+  If a kill ends contact, the killer's next contact with an opponent can continue the encounter within the same time limit.
+- **Trades.** Awpy keeps a {ref}`trade kill <kill-trades>` with the earlier kill of the teammate.
+  The trade window is 5.25 seconds. A series of trades can form one encounter.
+- **Shots between contacts.** Two contacts between the same opponents can belong to one encounter across a longer gap.
+  Each opponent must fire between the contacts. Each pause in that player's fire must stay within the contact limit.
+  This includes the pauses before the first shot and after the last shot.
+  Contact with a different opponent between these ticks breaks the link.
 
-| Encounters column | Meaning |
+Set `max_gap_seconds=0` to group only contacts on the same tick.
+
+To include missed shots as contacts, set `aim_tolerance_degrees` to a value above 0 and at most 90.
+Awpy checks shots on ticks when the shooter has no confirmed firearm hit.
+Awpy uses the map's collision mesh to check visibility.
+Exactly one visible opponent's eye position must be within the angle.
+Smoke, recoil, and bullet spread can affect the estimate.
+
+| Encounter column | Meaning |
 | --- | --- |
 | `encounter_id`, `round_num` | Encounter key and match round. |
-| `start_tick`, `end_tick` | Inclusive first and last observed contact in this group, including a participant's closing death. The inactivity allowance does not extend these bounds. |
-| `n_players`, `kills`, `inferred_shots` | Fixed participant count, confirmed enemy kills, and shots assigned to a target by the optional aim check. |
-| `end_reason` | `death`, `membership_change`, `inactivity` (a contact expired), or `round_end`. |
+| `start_tick`, `end_tick` | First and last contact ticks, including a death that ends the encounter. |
+| `n_players`, `kills` | Number of participants and number of enemy kills. |
+| `trades` | Number of trade kills for which the teammate also died in this encounter. Each trade kill also counts in `kills`. |
+| `inferred_shots` | Number of shots the optional aim check adds as contacts. |
+| `end_reason` | `death`, `membership_change` (active fights joined or split), `inactivity` (all contacts expired), or `round_end`. |
 
-| Encounter players column | Meaning |
+| Participant column | Meaning |
 | --- | --- |
 | `encounter_id`, `steamid` | One row per participant. Steam IDs are UInt64. |
-| `shots_fired`, `damage_dealt`, `damage_taken`, `kills`, `died` | All firearm shots by that player in the inclusive interval, enemy HP damage capped at remaining health, enemy kills, and whether they died. Shot counts can include shots at other targets. |
-| `snapshot_tick`, `name`, `side` | Player state sampled one tick before the encounter begins. State columns are null when that sample is unavailable. |
+| `shots_fired` | Firearm shots during the player's active intervals in the encounter. This count can include shots at other targets. |
+| `damage_dealt`, `damage_taken` | Health points the player took from opponents or lost to opponents. Damage cannot exceed the target's remaining health. |
+| `kills`, `died` | Number of opponents the player killed and whether the player died in the encounter. |
+| `snapshot_tick`, `name`, `side` | Tick, name, and side one tick before the encounter starts. If the sample is missing, these fields and the starting state are null. |
 | `health_before`, `armor_before`, `primary_weapon_before`, `active_weapon_before`, `equipment_value_before`, `x_before`, `y_before`, `z_before` | Starting health, armor, loadout, equipment value, and world position. |
 
-For multipart demos both tables include a zero-based `part`. Ticks are local
-to that recording. Encounters never span recordings or rounds.
+For multipart demos, both tables include `part`. Part numbers start at zero.
+Each encounter belongs to one round in one part. Tick numbers refer to that part.
 
 <a id="kills"></a>
 
@@ -156,29 +164,29 @@ For each of `attacker`, `victim`, `assister`:
 | `<who>_side` | str? | `terrorist` / `counter-terrorist`. |
 | `<who>_x` / `_y` / `_z` | f32? | World position (Hammer units) at the kill tick. |
 
-Plus the kill's own fields: `weapon` (str), `headshot` (bool), `dominated`,
-`noscope` (bool), `penetrated`, `revenge`, `thrusmoke` (bool), `hitgroup`,
-`hitgroup_name`, `is_trade` (bool), `victim_traded` (bool), and `tick`.
+Each kill also has `tick`, `weapon`, `headshot`, `assist_flash`, `dominated`,
+`noscope`, `penetrated`, `revenge`, `thrusmoke`, `hitgroup`, and `hitgroup_name`.
+Missing participant data has a null value.
 
-Participant columns are null if the participant is absent or cannot be resolved.
-
+(kill-trades)=
 ### Trades
 
-Two flags mark each kill's place in a trade. A **trade** is a kill that avenges a
-teammate killed within the last 5.25 seconds:
+A **trade** occurs when a player kills the opponent who killed a teammate within the previous 5.25 seconds.
+Each revenge kill matches the earliest eligible death on an earlier tick. If two deaths have the same tick,
+Awpy uses event order. Each death can have one match.
 
-| Column | Description |
-| --- | --- |
-| `is_trade` | This kill **is** a trade — the attacker killed someone who had just killed one of their teammates. |
-| `victim_traded` | This kill's **victim was traded** — a teammate of the victim killed this attacker within the window. |
+| Column | Type | Meaning |
+| --- | --- | --- |
+| `is_trade` | bool | True on the revenge kill. |
+| `victim_traded` | bool | True on the earlier kill. This flag contributes to `traded_deaths`. |
+| `traded_death_tick` | i32? | Tick of the earlier death, on the revenge kill. |
+| `traded_steamid` | u64? | Steam ID of the teammate who died, on the revenge kill. |
 
-Each revenge kill trades only the earliest qualifying teammate death within
-5.25 seconds. Each death can be traded once. Equal-tick deaths use event order.
-The revenge kill has `is_trade`; the matched death has `victim_traded`.
-Stats count `victim_traded` as `traded_deaths`.
-The two flag totals are equal. A kill can have both flags.
+A kill can have both flags.
 
 ```python
+import polars as pl
+
 # Headshot rate per weapon
 kills = demo.kills
 kills.group_by("weapon").agg(
@@ -192,12 +200,26 @@ kills.group_by("attacker_side").len()
 # Who trades for their team the most?
 kills.filter(pl.col("is_trade")).group_by("attacker_name").len().sort("len", descending=True)
 
-# How often does each player's death go unavenged?
+# Fraction of each player's deaths that a teammate traded
 kills.group_by("victim_name").agg(
     deaths=pl.len(),
     traded=pl.col("victim_traded").sum(),
 ).with_columns(trade_rate=pl.col("traded") / pl.col("deaths"))
 ```
+
+(kill-assists)=
+## Read assists for each kill
+
+`demo.kill_assists` has one row per assister per kill. Awpy includes the recorded assister
+and teammates whose flash still blinds the victim at death. Each player appears once per kill.
+The `demo.kills` table contains the single assister that the game recorded.
+
+| Column | Meaning |
+| --- | --- |
+| `tick`, `attacker_steamid`, `victim_steamid` | Kill tick, attacker, and victim. |
+| `steamid` | Steam ID of the assister. |
+| `flash` | True for a recorded flash assist or a match to an active flash. |
+| `part` | Recording index in a multipart demo. |
 
 <a id="damages"></a>
 
@@ -411,10 +433,8 @@ common scoreboard metrics. Columns: `steamid`, `name`, `rounds_played`, `kills`,
 `clutch_1v1` … `clutch_1v5`), plus utility: `utility_damage`, `flashes_thrown`,
 `enemies_flashed`, `flash_duration_dealt`.
 
-Assists include the kill event's recorded assister and teammates with an active
-blind on the victim at the kill. Each player counts once per kill. Flash assists
-are a subset of assists. Several players can receive credit for one kill.
-The `kills` table retains the event's single recorded assister.
+The `assists` count includes flash assists. To check the totals, select the same rounds
+in the {ref}`kill assist table <kill-assists>` and the scoreboard.
 
 See {doc}`reference` for metric definitions.
 KAST is the percentage of rounds with a kill, assist, survival, or traded death.

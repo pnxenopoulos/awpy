@@ -1,19 +1,39 @@
 # Changelog
 
-## Unreleased
+## 3.5.0
 
-- Update to pbdems2 0.4.3 and sync the CS2 protobufs to build `2000951`.
+- An encounter can continue when a player joins, leaves, or dies.
+  The default contact gap is 1.5 seconds. Fire from both opponents can connect two hits across a longer gap.
+- An encounter can include several kills. Awpy keeps a trade kill and the earlier kill in the same encounter.
+  The new `trades` column counts trade kills. Each trade kill also counts in `kills`.
+- Awpy counts each player's shots only during their time in the encounter.
 
-- Organize `awpy.plot` into modules by plot type. Existing plotting functions
-  are also available at their original import paths.
+- Navigation routes can use ladders in both directions when the map permits travel.
+- Use `weight="travel_time"` to find the fastest estimated route. Use
+  `NavMesh.travel_time()` to get its time in seconds.
+- Set `jumps=True` when loading a nav mesh to add standing jumps across gaps and ledges.
+  Awpy checks the flight path against the map's player collision mesh.
 
-- Add `plot.encounter_gif(demo, encounter_id)` to save a slow-motion radar replay
-  with participant health, recorded contacts, and encounter timing.
+- `Callouts.place_name()` returns the in-game place name at a world position.
+  Supply named boxes to give custom names priority.
 
-- Export `awpy.WEAPONS`, the names of primary and secondary firearms.
-- Add `awpy.encounters.find(demo)` and `Demo.encounters()` to find fights with fixed
-  participants and return encounter and player tables. An optional aim-angle check
-  includes missed shots.
+- `RoundEndModel.wpa()` now reports total Win Probability Added (WPA) and five components per player.
+  The components are damage, kills, trades, flash assists, and bomb plants.
+  A traded player can recover part of the loss from their death. Flash assisters share credit for the kill.
+  A completed plant gives credit to the planter and to teammates with evidence of site support.
+  Use `method="legacy"` for the original player totals.
+- `RoundEndModel.wpa_events()` shows each player's or team's share of an event in percentage points.
+- `Demo.kill_assists` lists the assisters for each kill. For a trade, `Demo.kills`
+  identifies the teammate who died (`traded_steamid`) and the tick of that death (`traded_death_tick`).
+
+## 3.4.0
+
+- Awpy uses pbdems2 0.4.4 and the CS2 protobufs for build `2000951`.
+- `awpy.plot` groups functions by plot type. Existing import paths still work.
+- `plot.encounter_gif()` saves a slow-motion radar replay with player health, combat events, and encounter times.
+- `awpy.WEAPONS` lists the primary and secondary firearms.
+- `awpy.encounters.find()` and `Demo.encounters()` return one table for encounters and one for participants.
+  An optional aim-angle check includes missed shots.
 
 ## 3.3.1
 

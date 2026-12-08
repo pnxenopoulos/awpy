@@ -51,6 +51,7 @@ autodoc_typehints = "signature"
 # External types remain visible. This offline build has no external inventories.
 # Keep missing references to Awpy objects as errors.
 nitpick_ignore = [
+    ("py:class", "collections.abc.Callable"),
     ("py:class", "collections.abc.Iterable"),
     ("py:class", "collections.abc.Mapping"),
     ("py:class", "collections.abc.Sequence"),
@@ -58,7 +59,10 @@ nitpick_ignore = [
     ("py:class", "matplotlib.axes._axes.Axes"),
     ("py:class", "matplotlib.figure.Figure"),
     ("py:class", "pathlib.Path"),
+    ("py:class", "Path"),
     ("py:class", "polars.DataFrame"),
+    ("py:class", "polars.dataframe.frame.DataFrame"),
+    ("py:class", "polars.series.series.Series"),
     ("py:class", "pl.DataFrame"),
     ("py:class", "Axes"),
     ("py:class", "Figure"),

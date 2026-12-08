@@ -291,9 +291,24 @@ class Demo:
         """
 
     def encounters(
-        self, *, max_gap_seconds: float = 1.0, aim_tolerance_degrees: float | None = None
+        self, *, max_gap_seconds: float = 1.5, aim_tolerance_degrees: float | None = None
     ) -> tuple[pl.DataFrame, pl.DataFrame]:
-        """Find fixed-participant fights. Return encounters and their player rows."""
+        """Find encounters between opponents in each live round.
+
+        An encounter can include several kills. A trade kill can link two kills
+        up to 5.25 seconds apart. Fire from both opponents can link two hits.
+
+        Args:
+            max_gap_seconds: Maximum pause between contacts or between shots from
+                each opponent. The default is 1.5 seconds. Zero groups contacts
+                only on the same tick.
+            aim_tolerance_degrees: Optional angle for missed shots. If exactly one
+                visible opponent is within this angle, Awpy counts the shot as a contact.
+
+        Returns:
+            Two tables with the same encounter_id key. The encounter table gives
+            the kill and trade counts. The participant table gives each player's statistics.
+        """
 
     def snapshots(
         self,
@@ -436,15 +451,30 @@ class Demo:
 
     @property
     def kills(self) -> pl.DataFrame:
-        """Read cached CS2 kills and resolved participants.
+        """Read one row for each kill in the demo.
 
         Returns:
-            The cached Polars DataFrame. See the dataset guide for all columns.
+            A cached Polars DataFrame with the attacker, victim, and recorded assister.
+            Missing participant data has a null value.
 
         Notes:
-            ``is_trade`` marks a kill that avenges a teammate within 5.25 seconds.
-            ``victim_traded`` marks the earlier death; stats count it as ``traded_deaths``.
-            Each kill trades only the earliest qualifying death. A kill can have both flags.
+            ``is_trade`` marks a revenge kill within 5.25 seconds of a teammate's death.
+            ``traded_death_tick`` and ``traded_steamid`` identify that death and teammate.
+            The earlier kill has ``victim_traded=True``. A kill can have both flags.
+        """
+
+    @property
+    def kill_assists(self) -> pl.DataFrame:
+        """Read the assists for each kill.
+
+        Returns:
+            A cached Polars DataFrame with one row per assister per kill.
+            The columns are ``tick``, ``attacker_steamid``, ``victim_steamid``,
+            ``steamid`` (assister), and ``flash``. Multipart demos also include ``part``.
+
+        Notes:
+            Awpy includes the recorded assister and teammates whose flash still blinds
+            the victim at death. A flash assist has ``flash=True``.
         """
 
     @property
@@ -674,11 +704,21 @@ class NavArea(TypedDict):
     centroid: Point
     size: float
 
+class JumpConnection(TypedDict):
+    """One inferred jump. Positions are in Hammer units. Times are in seconds."""
+
+    target: int
+    takeoff: Point
+    landing: Point
+    airtime: float
+    seconds: float
+
 class NavMesh:
     """Read CS2 navigation areas and query directed paths.
 
     Args:
         source: CS2 map name or local ``.nav`` path. A ``Path`` is always a file path.
+        jumps: Check the player collision mesh and add possible standing jumps. Default is false.
         version: awpy-data ClientVersion for a map name. Omit to select the newest cached release;
             an empty cache selects the latest release.
 
@@ -709,11 +749,15 @@ class NavMesh:
     sub_version: int
     is_analyzed: bool
     area_count: int
-    def __init__(self, source: str | Path, *, version: int | None = None) -> None:
+    def __init__(
+        self, source: str | Path, *, version: int | None = None, jumps: bool = False
+    ) -> None:
         """Load a CS2 navigation mesh.
 
         Args:
             source: CS2 map name or local ``.nav`` path. A ``Path`` is always a file path.
+            jumps: Add inferred jumps. A local nav file requires a matching ``.movement`` file
+                in the same directory. A map name uses both files from one release.
             version: awpy-data ClientVersion for a map name. Omit to select the newest cached
                 release; an empty cache selects the latest release.
         """
@@ -772,7 +816,18 @@ class NavMesh:
             area_id: Navigation area ID.
 
         Returns:
-            Distinct directly reachable area IDs.
+            Distinct exits across polygon edges, ladders, and enabled jumps.
+        """
+
+    def jump_connections(self, area_id: int) -> list[JumpConnection]:
+        """List the inferred jumps from an area. Each entry gives the target area, takeoff and
+        landing positions, time in the air, and total time between area centers in seconds.
+        Return an empty list if the area has no inferred jumps.
+        """
+
+    def travel_time(self, start: int | Point, end: int | Point) -> float | None:
+        """Estimate seconds on the fastest route between area centers. Supply IDs or world
+        positions. Return zero within one area and None if either area or the route is missing.
         """
 
     def find_path(
@@ -782,13 +837,13 @@ class NavMesh:
         *,
         weight: str = ...,
     ) -> list[int]:
-        """Find a directed route through the CS2 navigation graph.
+        """Find a directed route across navigation areas, ladders, and enabled jumps.
 
         Args:
             start: Start area ID or world ``(x, y, z)`` point.
             end: End area ID or world ``(x, y, z)`` point.
-            weight: ``distance`` uses 3D centroid distances; ``hops`` uses area count; ``size`` uses
-                adjacent area sizes.
+            weight: Use ``distance`` for center distance, ``hops`` for edge count, ``size`` for
+                adjacent area sizes, or ``travel_time`` for estimated seconds.
 
         Returns:
             Area IDs from start through end. Empty if an endpoint has no area or no route exists.

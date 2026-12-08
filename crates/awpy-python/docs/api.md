@@ -67,10 +67,18 @@ A map's navigation mesh: the walkable areas and the graph connecting them. See
    :special-members: __len__
 ```
 
+## Find an in-game place name
+
+See {ref}`map-callouts` for an example with custom boxes.
+
+```{eval-rst}
+.. autoclass:: awpy.Callouts
+   :members: place_name
+```
+
 ## Find encounters
 
-`awpy.encounters.find(demo)` accepts the same options as `demo.encounters()`.
-See {doc}`datasets` for the encounter and participant columns.
+See {ref}`encounter-search` for the contact rules and table columns.
 
 ```{eval-rst}
 .. autofunction:: awpy.encounters.find
@@ -103,8 +111,9 @@ Calculate map control from a nav mesh and player positions.
 
 ## Predict CS2 round outcomes with Awpy
 
-Install `awpy[win-prob]` to predict round outcomes and calculate player WPA.
-For examples, see {doc}`win-prob`.
+Install `awpy[win-prob]` to predict round outcomes and calculate Win Probability Added (WPA).
+Use `RoundEndModel.wpa()` for player totals. Use `RoundEndModel.wpa_events()` for individual shares.
+See {ref}`WPA examples and calculation rules <player-wpa>`.
 
 ```{eval-rst}
 .. automodule:: awpy.win_prob

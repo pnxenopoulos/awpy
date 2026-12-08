@@ -1,6 +1,6 @@
 """Download and cache versioned CS2 assets from ``awpy-data``.
 
-Assets include collision meshes, nav meshes, radar images, and coordinate tables.
+Assets include collision meshes, nav meshes, radar images, coordinate tables, and callout volumes.
 The cache is ``~/.awpy/<ClientVersion>/``. Set ``AWPY_DATA_DIR`` to change its root.
 
 Path helpers download missing assets and return local paths.
@@ -25,6 +25,7 @@ __all__ = [
     "AWPY_DATA_DIR",
     "DATA_REPO",
     "available_maps",
+    "callouts_path",
     "clear",
     "data_dir",
     "latest_version",
@@ -32,6 +33,7 @@ __all__ = [
     "manifest",
     "map_data",
     "mesh_path",
+    "movement_path",
     "nav_path",
     "radar_path",
     "resolve_version",
@@ -64,6 +66,7 @@ AWPY_DATA_DIR = _default_data_dir()
 # release asset that carries them; files end up at ``<version>/<subdir>/<map><ext>``.
 _KIND = {
     "geometry": {"zip": "geometry.zip", "subdir": "geometry", "ext": ".mesh"},
+    "movement": {"zip": "movement.zip", "subdir": "movement", "ext": ".movement"},
     "nav": {"zip": "navs.zip", "subdir": "navs", "ext": ".nav"},
     "radar": {"zip": "images.zip", "subdir": "radars", "ext": ".png"},
 }
@@ -71,9 +74,6 @@ _KIND = {
 # images.zip already stores members under a ``radars/`` prefix; the other
 # archives are flat, so they extract into ``<version>/<subdir>/``.
 _ZIP_HAS_PREFIX = {"images.zip"}
-
-# The plain (unzipped) JSON assets published alongside the archives.
-_JSON_ASSETS = ("manifest.json", "map_data.json")
 
 # Process-lifetime cache of the resolved "latest" release tag, so repeated
 # helper calls don't each hit the GitHub API.
@@ -234,7 +234,7 @@ def _ensure_zip(version: str, kind: str, *, force: bool = False) -> Path:
 
     Args:
         version: Release tag.
-        kind: Asset kind: ``geometry``, ``nav``, or ``radar``.
+        kind: One of the asset kinds in ``_KIND``.
         force: Download again even if the extraction marker exists.
 
     Returns:
@@ -267,7 +267,7 @@ def _asset_path(kind: str, map_name: str, version: int | None) -> Path:
     """Find a map asset and download its archive if needed.
 
     Args:
-        kind: Asset kind: ``geometry``, ``nav``, or ``radar``.
+        kind: One of the asset kinds in ``_KIND``.
         map_name: CS2 map name, such as ``"de_inferno"``.
         version: awpy-data ClientVersion. Use the newest cached release when omitted; download the
             latest release if the cache is empty.
@@ -278,7 +278,11 @@ def _asset_path(kind: str, map_name: str, version: int | None) -> Path:
     Raises:
         FileNotFoundError: If the release has no matching asset.
     """
-    tag = resolve_version(version)
+    return _release_asset(kind, map_name, resolve_version(version))
+
+
+def _release_asset(kind: str, map_name: str, tag: str) -> Path:
+    """Find the named map file in one release archive."""
     spec = _KIND[kind]
     dest = _ensure_zip(tag, kind)
     path = dest / f"{map_name}{spec['ext']}"
@@ -330,6 +334,20 @@ def nav_path(map_name: str, version: int | None = None) -> Path:
         Missing assets download on demand. Cached assets can be used offline.
     """
     return _asset_path("nav", map_name, version)
+
+
+def movement_path(map_name: str, version: int | None = None) -> Path:
+    """Get the full-resolution player collision file for a CS2 map.
+
+    Supply a ClientVersion to select a release. Older releases can lack movement.zip.
+    """
+    return _asset_path("movement", map_name, version)
+
+
+def _nav_jump_paths(map_name: str, version: int | None) -> tuple[Path, Path]:
+    """Get the nav and movement files from the same release."""
+    tag = resolve_version(version)
+    return _release_asset("nav", map_name, tag), _release_asset("movement", map_name, tag)
 
 
 def radar_path(map_name: str, version: int | None = None, *, lower: bool = False) -> Path:
@@ -387,6 +405,22 @@ def map_data(version: int | None = None) -> dict[str, Any]:
     return json.loads(_ensure_json(resolve_version(version), "map_data.json").read_text())
 
 
+def callouts_path(version: int | None = None) -> Path:
+    """Get the local path to the in-game callout volumes.
+
+    Args:
+        version: CS2 ClientVersion. The default uses the newest cached release,
+            or the latest release if the cache is empty.
+
+    Returns:
+        The path to the callouts.json file. Awpy downloads it on first use.
+
+    Raises:
+        FileNotFoundError: The selected release has no callout file.
+    """
+    return _ensure_json(resolve_version(version), "callouts.json")
+
+
 def available_maps(version: int | None = None) -> list[str]:
     """List CS2 maps in an awpy-data release.
 
@@ -424,9 +458,14 @@ def update(version: int | None = None, *, force: bool = False) -> Path:
     tag = str(version) if version is not None else latest_version()
     if force and (AWPY_DATA_DIR / tag).exists():
         shutil.rmtree(AWPY_DATA_DIR / tag)
-    for name in _JSON_ASSETS:
-        _ensure_json(tag, name)
+    metadata = json.loads(_ensure_json(tag, "manifest.json").read_bytes())
+    _ensure_json(tag, "map_data.json")
+    # Older releases contain only the coordinate table and the three archives.
+    if "callouts.json" in metadata.get("artifacts", {}):
+        _ensure_json(tag, "callouts.json")
     for kind in _KIND:
+        if kind == "movement" and "movement.zip" not in metadata.get("artifacts", {}):
+            continue
         _ensure_zip(tag, kind, force=force)
     return AWPY_DATA_DIR / tag
 

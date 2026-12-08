@@ -75,6 +75,9 @@ $HOME/.awpy/2000873/
     geometry/<map>.mesh    collision mesh for VisibilityChecker
 ```
 
+Releases with callout data also contain `callouts.json`. See {ref}`map-callouts`.
+Releases with player collision data contain `movement/<map>.movement` for jump routing.
+
 Path helpers download missing archives and return local paths:
 
 ```python
@@ -82,6 +85,7 @@ from awpy import data
 
 data.mesh_path("de_inferno")            # -> .../geometry/de_inferno.mesh
 data.nav_path("de_inferno")             # -> .../navs/de_inferno.nav
+data.movement_path("de_mirage")         # -> .../movement/de_mirage.movement (jump routing)
 data.radar_path("de_nuke")              # -> .../radars/de_nuke.png
 data.radar_path("de_nuke", lower=True)  # -> .../radars/de_nuke_lower.png
 ```

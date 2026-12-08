@@ -175,14 +175,21 @@ impl Mesh {
     /// Returns an error if the header is invalid, the data is incomplete,
     /// a count exceeds the supported size, or a triangle index is invalid.
     pub fn from_bytes(data: &[u8]) -> Result<Mesh> {
+        Self::parse_mesh(data, MAGIC)
+    }
+
+    pub(crate) fn parse_mesh(data: &[u8], magic: &[u8; 4]) -> Result<Mesh> {
         let parse = |context: &str| Error::Parse {
             context: format!("mesh: {context}"),
         };
         if data.len() < 16 {
             return Err(parse("truncated header"));
         }
-        if &data[..4] != MAGIC {
-            return Err(parse("bad magic (expected AWMH)"));
+        if &data[..4] != magic {
+            return Err(parse(&format!(
+                "bad magic (expected {})",
+                String::from_utf8_lossy(magic)
+            )));
         }
         let (header, _) = data[..16].as_chunks::<4>();
         let version = u32::from_le_bytes(header[1]);
@@ -272,6 +279,68 @@ pub struct VisibilityMesh {
 }
 
 impl VisibilityMesh {
+    /// Visit triangles whose bounding boxes can intersect the query box.
+    /// Stop when the visitor returns true.
+    fn visit_box(&self, min: Vec3, max: Vec3, mut test: impl FnMut([Vec3; 3]) -> bool) -> bool {
+        fn visit(
+            mesh: &VisibilityMesh,
+            i: u32,
+            min: Vec3,
+            max: Vec3,
+            test: &mut impl FnMut([Vec3; 3]) -> bool,
+        ) -> bool {
+            let node = &mesh.nodes[i as usize];
+            if (0..3).any(|a| node.aabb.max[a] < min[a] || node.aabb.min[a] > max[a]) {
+                return false;
+            }
+            if node.is_leaf() {
+                return mesh.order[node.start as usize..(node.start + node.count) as usize]
+                    .iter()
+                    .any(|&i| test(mesh.triangles[i as usize].map(|j| mesh.vertices[j as usize])));
+            }
+            visit(mesh, node.left, min, max, test) || visit(mesh, node.right, min, max, test)
+        }
+        !self.nodes.is_empty() && visit(self, 0, min, max, &mut test)
+    }
+
+    /// Highest walkable surface in this vertical interval at (x, y).
+    pub(crate) fn floor(&self, x: f32, y: f32, low: f32, high: f32) -> Option<f32> {
+        let mut floor: Option<f32> = None;
+        let top = [x, y, high];
+        self.visit_box([x, y, low], top, |[a, b, c]| {
+            let normal = cross(sub(b, a), sub(c, a));
+            if normal[2] * normal[2] >= 0.5 * dot(normal, normal)
+                && let Some(t) = moller_trumbore(top, [0., 0., -1.], a, b, c)
+                && (0.0..=high - low).contains(&t)
+            {
+                floor = Some(floor.map_or(high - t, |z| z.max(high - t)));
+            }
+            false
+        });
+        floor
+    }
+
+    /// Test a player volume against triangles with the separating axis theorem.
+    pub(crate) fn intersects_box(&self, min: Vec3, max: Vec3) -> bool {
+        let center = std::array::from_fn(|i| (min[i] + max[i]) * 0.5);
+        let half: Vec3 = std::array::from_fn(|i| (max[i] - min[i]) * 0.5);
+        self.visit_box(min, max, |tri| {
+            let [a, b, c] = tri.map(|v| sub(v, center));
+            let separated = |axis: Vec3| {
+                let (p, q, r) = (dot(a, axis), dot(b, axis), dot(c, axis));
+                let radius = dot(half, axis.map(f32::abs));
+                p.min(q).min(r) > radius || p.max(q).max(r) < -radius
+            };
+            let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+            let edges = [sub(b, a), sub(c, b), sub(a, c)];
+            !axes.into_iter().any(separated)
+                && !separated(cross(edges[0], edges[1]))
+                && !edges
+                    .iter()
+                    .any(|&edge| axes.iter().any(|&axis| separated(cross(edge, axis))))
+        })
+    }
+
     /// Load a mesh file and build its BVH.
     pub fn from_file(path: &Path) -> Result<VisibilityMesh> {
         Ok(VisibilityMesh::build(Mesh::from_file(path)?))

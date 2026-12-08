@@ -44,7 +44,9 @@ def encounter_demo():
         },
         schema_overrides={"tick": pl.Int32, "victim_steamid": pl.UInt64},
     )
-    demo.kills = demo.damages.tail(1)
+    demo.kills = demo.damages.tail(1).with_columns(
+        traded_death_tick=pl.lit(None, pl.Int32), traded_steamid=pl.lit(None, pl.UInt64)
+    )
     demo.shots = demo.damages.tail(2).select(
         "tick", steamid="attacker_steamid", side="attacker_side", weapon=pl.lit("weapon_ak47")
     )

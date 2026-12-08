@@ -6,9 +6,10 @@ from pathlib import Path
 
 import polars as pl
 import pytest
-from awpy import data, win_prob
+from awpy import NavMesh, VisibilityChecker, _wpa, data, win_prob
 from awpy._win_prob_features import features_at
 from awpy.cli import app
+from spatial_fixtures import square, write_mesh, write_nav
 from typer.testing import CliRunner
 from win_prob_fixtures import CT, MODEL, T, jump_model, round_demo
 
@@ -71,25 +72,177 @@ def test_unavailable_ticks_parts_and_rounds_raise(call, message: str) -> None:
 @pytest.mark.parametrize("attack", [(11, 1, 2, CT, T), (12, 1, 2, T, CT)])
 def test_wpa_credits_attacker_and_debits_victim(dataset: str, attack: tuple) -> None:
     demo = round_demo(**{"damages": [], "kills": [], dataset: [attack]})
-    assert WPA_MODEL.wpa(demo, round_num=1).rows() == [(1, 25.0), (2, -25.0)]
+    report = WPA_MODEL.wpa(demo, round_num=1)
+    category = "damage_wpa" if dataset == "damages" else "kill_wpa"
+    assert report.select("steamid", "wpa", category).rows() == [(1, 25.0, 25.0), (2, -25.0, -25.0)]
 
 
 def test_wpa_shares_a_tick_swing_and_counts_lethal_damage_once() -> None:
     lethal_hit, other_hit = (11, 1, 2, CT, T), (11, 3, 4, CT, T)
     demo = round_demo(damages=[lethal_hit, other_hit], kills=[lethal_hit])
-    assert WPA_MODEL.wpa(demo).rows() == [(1, 12.5), (3, 12.5), (2, -12.5), (4, -12.5)]
+    assert WPA_MODEL.wpa(demo).select("steamid", "wpa", "damage_wpa", "kill_wpa").rows() == [
+        (1, 12.5, 0.0, 12.5),
+        (3, 12.5, 12.5, 0.0),
+        (2, -12.5, 0.0, -12.5),
+        (4, -12.5, -12.5, 0.0),
+    ]
 
 
 def test_wpa_gives_a_mixed_tick_swing_to_the_side_that_gained() -> None:
     demo = round_demo(damages=[(11, 1, 2, CT, T), (11, 3, 4, T, CT)], kills=[])
-    assert WPA_MODEL.wpa(demo).rows() == [(1, 25.0), (3, 0.0), (4, 0.0), (2, -25.0)]
+    assert WPA_MODEL.wpa(demo).select("steamid", "wpa").rows() == [
+        (1, 25.0),
+        (3, 0.0),
+        (4, 0.0),
+        (2, -25.0),
+    ]
 
 
 @pytest.mark.parametrize("tick", [9, 10, 13, 14, 21])
 def test_wpa_needs_both_snapshots_in_the_same_live_round(tick: int) -> None:
     result = WPA_MODEL.wpa(round_demo(damages=[(tick, 1, 2, CT, T)], kills=[]))
     assert result.is_empty()
-    assert result.schema == {"steamid": pl.UInt64, "wpa": pl.Float64}
+    assert result.schema == {
+        "steamid": pl.UInt64,
+        "wpa": pl.Float64,
+        "damage_wpa": pl.Float64,
+        "kill_wpa": pl.Float64,
+        "trade_wpa": pl.Float64,
+        "flash_wpa": pl.Float64,
+        "plant_wpa": pl.Float64,
+    }
+
+
+@pytest.mark.parametrize(("after", "recovery"), [(0.55, 7.5), (0.25, 12.5)])
+def test_trade_shares_only_the_matched_loss_after_flash_credit(
+    after, recovery, monkeypatch
+) -> None:
+    demo = round_demo(kills=[(11, 1, 2, CT, T), (12, 3, 1, T, CT)])
+    monkeypatch.setattr(
+        demo,
+        "kills",
+        demo.kills.with_columns(
+            is_trade=pl.col("tick") == 12,
+            traded_death_tick=pl.when(pl.col("tick") == 12).then(11),
+            traded_steamid=pl.when(pl.col("tick") == 12).then(2).cast(pl.UInt64),
+        ),
+    )
+    # One recorded and one inferred flash. A repeated source counts once.
+    monkeypatch.setattr(
+        demo,
+        "kill_assists",
+        pl.DataFrame(
+            [(12, 3, 1, i, True) for i in (4, 5, 4)], schema=demo.kill_assists.schema, orient="row"
+        ),
+    )
+    model = jump_model(
+        pl.when(pl.col("tick") == 11)
+        .then(0.75)
+        .when(pl.col("tick") == 12)
+        .then(after)
+        .otherwise(0.5)
+    )
+    events = model.wpa_events(demo).filter(pl.col("tick") == 12)
+    credited = {
+        (role, player): w for role, player, w in events.select("role", "steamid", "wpa").rows()
+    }
+    swing = (0.75 - after) * 100
+    assert credited == pytest.approx(
+        {
+            ("victim", 1): -swing,
+            ("kill", 3): 0.75 * swing - recovery,
+            ("flash_assist", 4): 0.125 * swing,
+            ("flash_assist", 5): 0.125 * swing,
+            ("trade_recovery", 2): recovery,
+        }
+    )
+    assert events.filter(pl.col("role") == "trade_recovery")["related_tick"].item() == 11
+    assert dict(events.select("role", "category").rows()) == {
+        "kill": "trade",
+        "victim": "trade",
+        "trade_recovery": "trade",
+        "flash_assist": "flash",
+    }
+    report = model.wpa(demo)
+    for player, kill, trade, flash in [
+        (1, 25, -swing, 0),
+        (2, -25, recovery, 0),
+        (3, 0, 0.75 * swing - recovery, 0),
+        (4, 0, 0, 0.125 * swing),
+        (5, 0, 0, 0.125 * swing),
+    ]:
+        row = report.filter(pl.col("steamid") == player)
+        assert row.select(
+            "damage_wpa", "kill_wpa", "trade_wpa", "flash_wpa", "plant_wpa", "wpa"
+        ).row(0) == pytest.approx((0, kill, trade, flash, 0, kill + trade + flash))
+    legacy = model.wpa(demo, method="legacy")
+    assert legacy.filter(pl.col("steamid") == 2)["wpa"].item() == -25
+    assert legacy.filter(pl.col("steamid") == 3).select("kill_wpa", "trade_wpa", "flash_wpa").row(
+        0
+    ) == pytest.approx((0, swing, 0))
+
+
+def test_plant_rewards_local_evidence_and_keeps_team_debit(monkeypatch) -> None:
+    demo = round_demo(kills=[(11, 4, 1, T, CT), (16, 5, 1, T, CT)])
+    monkeypatch.setattr(demo, "bomb", demo.bomb.with_columns(steamid=pl.lit(2, pl.UInt64)))
+    monkeypatch.setattr(_wpa._Site, "weight", lambda self, point, bomb: 1.0)
+    monkeypatch.setattr(_wpa._Site, "geometry", None)
+    model = jump_model(pl.when(pl.col("tick") >= 15).then(0.25).otherwise(0.5))
+    events = model.wpa_events(demo).filter(pl.col("event") == "plant")
+    assert events.select("side", "steamid", "role", "wpa").rows() == [
+        (CT, None, "team", -25),
+        (T, 2, "planter", 12.5),
+        (T, 4, "plant_support", 12.5),
+    ]
+    assert events.filter(pl.col("role") == "plant_support").select("evidence", "related_tick").row(
+        0
+    ) == ("kill", 11)
+    report = model.wpa(demo)
+    assert report["wpa"].sum() == 25
+    assert report.filter(pl.col("plant_wpa") != 0).select("steamid", "plant_wpa").rows() == [
+        (2, 12.5),
+        (4, 12.5),
+    ]
+    assert model.wpa(demo, method="legacy")["wpa"].sum() == 0
+    monkeypatch.setattr(_wpa._Site, "weight", lambda self, point, bomb: 0.0)
+    assert model.wpa_events(demo).filter(pl.col("role") == "planter")["wpa"].item() == 25
+
+
+def test_plant_support_uses_walkable_routes_and_short_clear_mesh_connections(
+    tmp_path, monkeypatch
+) -> None:
+    nav = tmp_path / "site.nav"
+    mesh = tmp_path / "site.mesh"
+    # The third area is directly above the first two, with no connection between floors.
+    write_nav(nav, [(1, square(0, 0), [2]), (2, square(100, 0), []), (3, square(0, 0, 200), [])])
+    write_mesh(mesh, [(110, -50, 0), (110, 50, 0), (110, 0, 100)], [(0, 1, 2)])
+    monkeypatch.setattr(_wpa._Site, "nav", NavMesh(nav))
+    monkeypatch.setattr(_wpa._Site, "geometry", VisibilityChecker(mesh))
+    site = _wpa._Site("test")
+    point = (0.5, 0.5, 0.0)
+    assert site.weight(point, (100.5, 0.5, 0)) == pytest.approx(1 - 100 / 1200)
+    assert site.weight(point, (105.5, 0.5, 0)) == pytest.approx(1 - 105 / 1200)
+    assert site.weight(point, (115.5, 0.5, 0)) == 0  # across the wall
+    assert site.weight(point, (0.5, 0.5, 200)) == 0
+    assert site.weight(point, (170, 0.5, 0)) == 0
+
+
+@pytest.mark.parametrize("victim_id", [1, None])
+def test_mixed_plant_tick_is_one_signed_team_event(victim_id) -> None:
+    demo = round_demo(kills=[(15, 2, victim_id, T, CT)])
+    model = jump_model(pl.when(pl.col("tick") >= 15).then(0.75).otherwise(0.5))
+    assert model.wpa_events(demo).select("event", "side", "steamid", "wpa").rows() == [
+        ("plant_combat", CT, None, 25),
+        ("plant_combat", T, None, -25),
+    ]
+    assert model.wpa(demo).is_empty()
+    assert model.wpa_events(demo)["category"].to_list() == [None, None]
+
+
+def test_unexplained_combat_swing_is_accounted_to_teams() -> None:
+    demo = round_demo(kills=[(11, 1, 2, T, CT)])
+    teams = WPA_MODEL.wpa_events(demo).filter(pl.col("tick") == 11, pl.col("role") == "team")
+    assert teams.select("side", "wpa").rows() == [(CT, 25), (T, -25)]
 
 
 @pytest.fixture

@@ -185,21 +185,19 @@ Altitude determines each player's panel.
 
 ### Replay an encounter by ID
 
-`plot.encounter_gif(demo, encounter_id)` writes `encounter-<id>.gif` in the
-working directory and returns its `Path`. Each replay shows the participants
-on a cropped radar, their health, and recorded hits and deaths. The cursor
-marks the current tick. The highlighted section starts at the encounter's
-first tick, after up to half a second of lead-in from the same live round.
+`plot.encounter_gif()` returns the path to the GIF. The replay shows each
+participant's position and health. The timeline shows recorded hits and deaths.
+Playback starts up to half a second before the first contact.
 
 ```python
 from awpy import Demo, plot
 
 demo = Demo("furia-vs-betboom-m2-mirage.dem")
-path = plot.encounter_gif(demo, 233)
+path = plot.encounter_gif(demo, 1)
 ```
 
-Encounter IDs belong to a particular search. For custom searches or several
-clips from the same demo, pass the original pair of tables:
+Encounter IDs apply to one search. For a custom search, pass both tables to
+`encounter_gif()`. You can use the same tables for several clips.
 
 ```python
 tables = demo.encounters(max_gap_seconds=0.75)

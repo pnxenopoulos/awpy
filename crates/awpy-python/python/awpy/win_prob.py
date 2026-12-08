@@ -1,4 +1,4 @@
-"""Predict CS2 round outcomes with the optional ``awpy[win-prob]`` extra."""
+"""Predict CS2 round outcomes and calculate Win Probability Added (WPA)."""
 
 import json
 import re
@@ -7,21 +7,18 @@ from hashlib import file_digest
 from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 import polars as pl
 
-from awpy import data
+from awpy import _wpa, data
 from awpy._awpy import Demo
 from awpy._win_prob_features import (
     BASE_FEATURE_COLUMNS,
-    ENEMY_ATTACK,
     FEATURE_COLUMNS,
-    SIDES,
     features_at,
     recording_for,
-    round_windows,
 )
 
 __all__ = ["DEFAULT_MODEL", "ROUND_END_REASONS", "RoundEndModel", "get_model", "load_model"]
@@ -56,14 +53,14 @@ _OUTPUT_SCHEMA = {
 
 
 def get_model(model: str = DEFAULT_MODEL, *, force: bool = False) -> Path:
-    """Download a versioned Kumo context and verify its release checksum.
+    """Get the Kumo context file. Verify the checksum after a download.
 
     Args:
         model: Model ID, for example ``kumo-round-end/v1.0.0``.
-        force: If ``True``, download the context also when it is in the cache.
+        force: If ``True``, download a new copy of the context.
 
     Returns:
-        The path of the context Parquet file in the Awpy cache.
+        The path to the Parquet file in the Awpy cache.
 
     Raises:
         ValueError: If the ID, manifest, or checksum is not valid.
@@ -148,10 +145,7 @@ def _load_scorer(model_id: str, device: str | None) -> Callable[[pl.DataFrame], 
 
 
 class RoundEndModel:
-    """A fitted Kumo context that scores ticks from one or more demos.
-
-    Use :func:`load_model` to load a released context.
-    """
+    """A model for round outcomes and player WPA. Use :func:`load_model` to load it."""
 
     def __init__(self, model_id: str, score: Callable[[pl.DataFrame], pl.DataFrame]) -> None:
         self.model_id = model_id
@@ -160,20 +154,19 @@ class RoundEndModel:
     def predict(
         self, demo: Demo, *, ticks: int | Sequence[int] | pl.Series, part: int | None = None
     ) -> pl.DataFrame:
-        """Predict the round-end reason and the winning side at exact demo ticks.
+        """Calculate the probability of each round-end reason and each side's win probability.
 
         Args:
             demo: CS2 demo to score.
-            ticks: One tick or a sequence of ticks in the recording. Each tick
-                must be from freeze end to the round decision, inclusive.
-            part: Zero-based recording index. Necessary for a multipart demo.
+            ticks: One tick, a sequence of ticks, or a Polars Series. Each tick
+                must be between the end of freeze time and the round decision, inclusive.
+            part: Recording index, starting at zero. Required for a multipart demo.
 
         Returns:
-            One row for each requested tick, in input order. The columns are
-            ``tick``, ``round_num``, ``predicted_round_end_reason``, one
-            probability for each reason in :data:`ROUND_END_REASONS`,
-            ``ct_win_probability``, and ``t_win_probability``. Probabilities
-            are from 0 to 1.
+            One row per tick in input order. Each row includes ``tick``, ``round_num``,
+            and ``predicted_round_end_reason``. Each reason in :data:`ROUND_END_REASONS`
+            has a probability column. The side probabilities are ``ct_win_probability``
+            and ``t_win_probability``. All probabilities range from 0 to 1.
 
         Raises:
             ValueError: If a tick is not valid, is not in live play, or has no
@@ -185,73 +178,80 @@ class RoundEndModel:
             raise ValueError("ticks must be nonnegative 32-bit integers")
         return self._predict(recording, requested)
 
-    def wpa(
-        self, demo: Demo, *, round_num: int | None = None, part: int | None = None
+    def wpa_events(
+        self,
+        demo: Demo,
+        *,
+        round_num: int | None = None,
+        part: int | None = None,
     ) -> pl.DataFrame:
-        """Calculate player Win Probability Added (WPA) from damage and kills.
+        """Return the WPA that each player or team receives from an attack or a bomb plant.
 
         Args:
             demo: CS2 demo to score.
-            round_num: Completed round to score. If ``None``, score all
-                completed rounds in the recording.
-            part: Zero-based recording index. Necessary for a multipart demo.
+            round_num: Round number. The default includes all completed rounds.
+            part: Recording index, starting at zero. Required for a multipart demo.
 
         Returns:
-            The columns ``steamid`` (UInt64) and ``wpa`` (Float64), sorted by
-            WPA. WPA is the sum of a player's gains and losses in percentage
-            points.
+            One row per share, with signed ``wpa`` in percentage points.
+            The ``event``, ``round_num``, and ``tick`` identify the play.
+            Combat rows can include ``attacker_steamid`` and ``victim_steamid``.
+            The ``side``, ``steamid``, and ``role`` identify the recipient.
+            A null ``steamid`` identifies a team share. The ``category`` gives the WPA component.
+            For trade recovery, ``related_tick`` gives the earlier death tick.
+            For plant support, ``evidence`` and ``related_tick`` identify the supporting action.
 
         Raises:
-            ValueError: If the recording or the round is not available.
+            ValueError: The round or recording selection is invalid.
 
         Notes:
-            Compare the predictions at the end of each attack tick and of the
-            tick before it. Count each enemy attacker and victim pair one time
-            for each tick, also when a hit kills. The pairs that attack for the
-            side that gains share the change equally. Add each share to the
-            attacker and subtract it from the victim. Both players must have
-            Steam IDs. Ignore a tick if one of the two ticks has no player
-            snapshot.
+            Awpy skips an event if its tick or the preceding tick has no player snapshot.
         """
-        recording = recording_for(demo, part)
-        windows = round_windows(recording, round_num)
-        recording.load("damages", "kills")
-        attacker, victim = pl.col("attacker_steamid"), pl.col("victim_steamid")
-        # One row for each enemy attacker and victim pair on each live attack tick.
-        # Keep a fixed row order, so that the float sums are the same on each run.
-        attacks = (
-            pl.concat(
-                frame.select("tick", attacker, victim, "attacker_side", "victim_side")
-                for frame in (recording.damages, recording.kills)
-            )
-            .filter(ENEMY_ATTACK, attacker > 0, victim > 0, attacker != victim)
-            .unique(maintain_order=True)
-            .sort("tick", maintain_order=True)
-            .join_asof(windows, left_on="tick", right_on="freeze_end_tick")
-            .filter(pl.col("tick").is_between("freeze_end_tick", "end_tick", closed="right"))
-        )
-        ticks = set(attacks["tick"])
-        scores = self._predict(
-            recording, sorted(ticks | {tick - 1 for tick in ticks}), allow_missing=True
-        )
-        # The change in CT win probability from the tick before each attack tick.
-        ct_win, swing = pl.col("ct_win_probability"), pl.col("swing")
-        swings = scores.join(scores.select(pl.col("tick") + 1, before=ct_win), on="tick").select(
-            "tick", swing=ct_win - pl.col("before")
-        )
-        gains = pl.when(pl.col("attacker_side") == SIDES[0]).then(swing > 0).otherwise(swing < 0)
-        credits = attacks.join(swings, on="tick", maintain_order="left").with_columns(
-            wpa=pl.when(gains).then(swing.abs() * 100 / gains.sum().over("tick")).otherwise(0.0)
-        )
+        return _wpa.events(self, recording_for(demo, part), round_num)
+
+    def wpa(
+        self,
+        demo: Demo,
+        *,
+        round_num: int | None = None,
+        part: int | None = None,
+        method: Literal["attributed", "legacy"] = "attributed",
+    ) -> pl.DataFrame:
+        """Calculate total WPA and its five components for each player.
+
+        Args:
+            demo: CS2 demo to score.
+            round_num: Round number. The default includes all completed rounds.
+            part: Recording index, starting at zero. Required for a multipart demo.
+            method: ``"attributed"`` uses the player shares from :meth:`wpa_events`.
+                ``"legacy"`` uses the original attack-only calculation.
+
+        Returns:
+            One row per identified player who receives a share, highest total first.
+            The columns are ``steamid``, ``wpa``, ``damage_wpa``, ``kill_wpa``,
+            ``trade_wpa``, ``flash_wpa``, and ``plant_wpa``. The five signed
+            components sum to ``wpa`` in percentage points. Team shares appear only
+            in :meth:`wpa_events`.
+
+        Raises:
+            ValueError: The method, round, or recording selection is invalid.
+        """
+        if method not in ("attributed", "legacy"):
+            raise ValueError("method must be 'attributed' or 'legacy'")
+        events = _wpa.events(self, recording_for(demo, part), round_num, legacy=method == "legacy")
         return (
-            pl.concat(
-                [
-                    credits.select(steamid=attacker, wpa=pl.col("wpa")),
-                    credits.select(steamid=victim, wpa=-pl.col("wpa")),
-                ]
-            )
+            events.filter(pl.col("steamid").is_not_null())
             .group_by("steamid", maintain_order=True)
-            .agg(pl.col("wpa").sum())
+            .agg(
+                pl.col("wpa").sum(),
+                *(
+                    pl.col("wpa")
+                    .filter(pl.col("category") == category)
+                    .sum()
+                    .alias(f"{category}_wpa")
+                    for category in _wpa.CATEGORIES
+                ),
+            )
             .sort(["wpa", "steamid"], descending=[True, False])
         )
 
@@ -304,14 +304,12 @@ def load_model(model: str = DEFAULT_MODEL, *, device: str | None = None) -> Roun
         device: PyTorch device. The default is CUDA if it is available, or CPU.
 
     Returns:
-        A model that is ready to score ticks. Keep it to use the fitted context
-        again.
+        A model that is ready to score ticks. Reuse this model for subsequent queries.
 
     Raises:
         ImportError: If the ``awpy[win-prob]`` dependencies are not installed.
 
     Notes:
-        If the pretrained Kumo checkpoint is not in the Hugging Face cache, also
-        download the checkpoint.
+        Kumo downloads its pretrained checkpoint if the Hugging Face cache does not contain it.
     """
     return RoundEndModel(model, _load_scorer(model, device))

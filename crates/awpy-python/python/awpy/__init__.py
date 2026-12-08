@@ -13,12 +13,14 @@ except PackageNotFoundError:  # pragma: no cover - source checkout without insta
 
 from awpy import data, encounters, map_control
 from awpy._awpy import WEAPONS, Demo, InvalidDemoError, NavMesh, VisibilityChecker
+from awpy.callouts import Callouts
 from awpy.schema import GAME_EVENTS, SNAPSHOT_PROPERTIES
 
 __all__ = [
     "GAME_EVENTS",
     "SNAPSHOT_PROPERTIES",
     "WEAPONS",
+    "Callouts",
     "Demo",
     "InvalidDemoError",
     "NavMesh",
