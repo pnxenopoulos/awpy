@@ -50,7 +50,7 @@ Awpy and the Deadlock parser [Boon](https://github.com/pnxenopoulos/boon) use th
 - Read match events, player state, rounds, and statistics as DataFrames.
 - Select the datasets, ticks, or entity properties that you need.
 - Reconstruct rounds from game state, including demos without round events.
-- Predict round outcomes, plot win probability, and calculate player WPA with the [win probability extra](https://awpy.readthedocs.io/en/latest/win-prob.html).
+- Calculate Win Probability Added (WPA) by player or event. See the [round win probability guide](https://awpy.readthedocs.io/en/latest/win-prob.html) for predictions and plots.
 - Use the Python API, Rust library, or command-line interface.
 
 <a id="installation"></a>
@@ -196,7 +196,7 @@ Dataset properties return cached DataFrames. Use `demo.load("kills", "damages", 
 | `chat` | Recorded chat messages and channels. |
 | `convars` | Server console variables (`mp_maxrounds`, ...) as a `dict[str, str]`. |
 | `snapshots(*, ticks / every / seconds / events / start_tick / end_tick)` | Per-player game state (position, eye angles, health, armor, economy, and loadout) at a tick, a list of ticks, a contiguous range, or sampled across the match by a stride and/or event ticks. |
-| [`encounters()`](crates/awpy-python/docs/datasets.md#find-encounters) | Two tables of fights and their participants, including nonlethal engagements and players who took no shots. |
+| [`encounters()`](crates/awpy-python/docs/datasets.md#find-encounters) | One table gives each encounter and its kill and trade counts. A second table gives each participant's damage, kills, and shots. |
 
 For events without a dedicated dataset, the `demo.events` mapping returns any game event as a DataFrame, and `ticks(props)` returns one row per player per tick for any networked properties.
 

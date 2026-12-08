@@ -13,8 +13,13 @@ KILLS = ((11, 1, 2, CT, T), (13, 1, 3, CT, T), (17, 2, 1, T, CT), (18, 2, 3, T, 
 
 
 def combat(rows: Iterable[tuple]) -> pl.DataFrame:
-    schema = {"tick": pl.Int32, "attacker_steamid": pl.UInt64, "victim_steamid": pl.UInt64}
-    schema |= {"attacker_side": pl.String, "victim_side": pl.String}
+    schema = {
+        "tick": pl.Int32,
+        "attacker_steamid": pl.UInt64,
+        "victim_steamid": pl.UInt64,
+        "attacker_side": pl.String,
+        "victim_side": pl.String,
+    }
     return pl.DataFrame(rows, schema=schema, orient="row")
 
 
@@ -32,10 +37,33 @@ class RoundDemo:
     )
     bomb = pl.DataFrame(
         {"tick": [15], "event": ["finish_plant"], "bombsite": ["A"], "x": [0], "y": [0], "z": [0]}
-    ).with_columns(pl.col("tick").cast(pl.Int32))
+    ).with_columns(pl.col("tick").cast(pl.Int32), steamid=pl.lit(None, pl.UInt64))
+    kill_assists = pl.DataFrame(
+        schema={
+            "tick": pl.Int32,
+            "attacker_steamid": pl.UInt64,
+            "victim_steamid": pl.UInt64,
+            "steamid": pl.UInt64,
+            "flash": pl.Boolean,
+        }
+    )
+    blinds = combat([]).with_columns(
+        duration=pl.lit(None, pl.Float32),
+        **{f"victim_{axis}": pl.lit(None, pl.Float32) for axis in "xyz"},
+    )
 
     def __init__(self, damages: Iterable[tuple] = (), kills: Iterable[tuple] = KILLS) -> None:
-        self.damages, self.kills = combat(damages), combat(kills)
+        position = {f"victim_{axis}": pl.lit(0.0, pl.Float32) for axis in "xyz"}
+        self.damages = combat(damages).with_columns(**position)
+        self.kills = combat(kills).with_columns(
+            is_trade=False,
+            traded_death_tick=pl.lit(None, pl.Int32),
+            traded_steamid=pl.lit(None, pl.UInt64),
+            **position,
+        )
+
+    def seconds_to_tick(self, seconds: float) -> int:
+        return round(seconds * self.tick_rate)
 
     def load(self, *datasets: str) -> None:
         pass
@@ -55,6 +83,12 @@ class RoundDemo:
             },
             orient="row",
         ).with_columns(
+            steamid=pl.when(pl.col("side") == CT).then(1).otherwise(2).cast(pl.UInt64),
+            pitch=0.0,
+            yaw=0.0,
+            is_crouched=False,
+            is_blinded=False,
+            active_weapon=pl.col("primary_weapon"),
             armor=50,
             has_helmet=True,
             has_defuser=True,

@@ -119,7 +119,7 @@ datasets! {
     events, projectiles;
     rounds, kills: events, damages: events, bomb: events,
     grenades: projectiles, fires: projectiles, smokes: projectiles,
-    shots: events, stats, players, round_economy, chat, blinds: events, item_events,
+    shots: events, kill_assists, stats, players, round_economy, chat, blinds: events, item_events,
 }
 
 /// Build a `DataFrame` from columns, inferring the row count from the first
@@ -578,16 +578,8 @@ impl Demo {
         })
     }
 
-    /// Find fixed groups of opponents engaged in combat during live rounds.
-    ///
-    /// Args:
-    ///     max_gap_seconds: Maximum time between contacts to keep a pair engaged.
-    ///     aim_tolerance_degrees: If supplied, include missed firearm shots with one
-    ///         plausible enemy within this angle and a clear map sightline.
-    ///
-    /// Returns:
-    ///     Two Polars DataFrames: encounters and encounter_players, joined by encounter_id.
-    #[pyo3(signature = (*, max_gap_seconds=1.0, aim_tolerance_degrees=None))]
+    #[doc = stub_doc!("Demo.encounters")]
+    #[pyo3(signature = (*, max_gap_seconds=1.5, aim_tolerance_degrees=None))]
     fn encounters(
         slf: PyRef<'_, Self>,
         max_gap_seconds: f64,
@@ -608,6 +600,39 @@ impl Demo {
     #[getter]
     fn kills(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         event_frame!(self, py, kills)
+    }
+
+    #[doc = stub_doc!("Demo.kill_assists")]
+    #[getter]
+    fn kill_assists(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let cache = &self.recording.event_datasets_cache;
+        let (kills, blinds) = if let Some(pair) = cache.kills.get().zip(cache.blinds.get()) {
+            pair
+        } else {
+            let events = self.parsed_player_stats_inputs(py)?.event_datasets();
+            (&events.kills, &events.blinds)
+        };
+        let rounds = self.parsed_rounds(py)?;
+        let rate = self.tick_rate();
+        self.cached_frame(py, "kill_assists", || {
+            let resolved = awpy::stats::kill_assists(kills, blinds, rounds, rate);
+            let rows: Vec<_> = kills
+                .iter()
+                .zip(resolved)
+                .flat_map(|(k, assisters)| {
+                    assisters
+                        .into_iter()
+                        .map(move |(steamid, (_, flash))| KillAssist {
+                            tick: k.tick,
+                            attacker_steamid: k.attacker_steamid,
+                            victim_steamid: k.victim_steamid,
+                            steamid,
+                            flash,
+                        })
+                })
+                .collect();
+            Rows::frame(&rows).map_err(polars_err)
+        })
     }
 
     #[doc = stub_doc!("Demo.damages")]
@@ -1503,17 +1528,12 @@ fn resolve_asset_source(
     suffix: &str,
     resolver: &str,
 ) -> PyResult<PathBuf> {
-    let map_name = source
-        .cast::<PyString>()
-        .ok()
-        .map(|s| s.to_cow())
-        .transpose()?
-        .filter(|s| !s.ends_with(suffix) && !s.contains(['/', '\\']));
+    let map_name = asset_map_name(source, suffix)?;
 
     if let Some(map) = map_name {
         return py
             .import("awpy.data")?
-            .call_method1(resolver, (map.as_ref(), version))?
+            .call_method1(resolver, (map, version))?
             .extract();
     }
     if version.is_some() {
@@ -1530,6 +1550,16 @@ fn resolve_asset_source(
         )));
     }
     Ok(path)
+}
+
+fn asset_map_name(source: &Bound<'_, PyAny>, suffix: &str) -> PyResult<Option<String>> {
+    Ok(source
+        .cast::<PyString>()
+        .ok()
+        .map(|s| s.to_cow())
+        .transpose()?
+        .filter(|s| !s.ends_with(suffix) && !s.contains(['/', '\\']))
+        .map(|s| s.into_owned()))
 }
 
 #[doc = stub_doc!("VisibilityChecker")]
@@ -1790,8 +1820,9 @@ fn parse_path_weight(weight: &str) -> PyResult<PathWeight> {
         "distance" | "dist" => Ok(PathWeight::Distance),
         "hops" | "hop" => Ok(PathWeight::Hops),
         "size" => Ok(PathWeight::Size),
+        "travel_time" => Ok(PathWeight::TravelTime),
         other => Err(PyValueError::new_err(format!(
-            "unknown weight {other:?}; expected 'distance', 'hops', or 'size'"
+            "unknown weight {other:?}; expected 'distance', 'hops', 'size', or 'travel_time'"
         ))),
     }
 }
@@ -1821,16 +1852,36 @@ impl NavMesh {
 #[pymethods]
 impl NavMesh {
     #[new]
-    #[pyo3(signature = (source, *, version=None))]
-    #[pyo3(text_signature = "(source, *, version=None)")]
+    #[pyo3(signature = (source, *, version=None, jumps=false))]
     #[doc = stub_doc!("NavMesh.__init__")]
     fn new(
         py: Python<'_>,
         source: &Bound<'_, PyAny>,
         version: Option<&Bound<'_, PyAny>>,
+        jumps: bool,
     ) -> PyResult<Self> {
-        let path = resolve_asset_source(py, source, version, ".nav", "nav_path")?;
-        let nav = Nav::from_file(&path).map_err(mesh_to_py_err)?;
+        let (path, movement) = if jumps && let Some(map) = asset_map_name(source, ".nav")? {
+            let (path, movement): (PathBuf, PathBuf) = py
+                .import("awpy.data")?
+                .call_method1("_nav_jump_paths", (map, version))?
+                .extract()?;
+            (path, Some(movement))
+        } else {
+            let path = resolve_asset_source(py, source, version, ".nav", "nav_path")?;
+            let movement = jumps.then(|| path.with_extension("movement"));
+            (path, movement)
+        };
+        let mut nav = Nav::from_file(&path).map_err(mesh_to_py_err)?;
+        if let Some(file) = movement {
+            if !file.is_file() {
+                return Err(PyFileNotFoundError::new_err(format!(
+                    "missing player collision: {}",
+                    file.display()
+                )));
+            }
+            py.detach(|| nav.infer_jumps(&file))
+                .map_err(mesh_to_py_err)?;
+        }
         Ok(Self { nav, path })
     }
 
@@ -1945,6 +1996,38 @@ impl NavMesh {
     #[pyo3(text_signature = "($self, area_id)")]
     fn neighbors(&self, area_id: u32) -> Vec<u32> {
         self.nav.neighbors(area_id)
+    }
+
+    #[doc = stub_doc!("NavMesh.jump_connections")]
+    fn jump_connections(&self, py: Python<'_>, area_id: u32) -> PyResult<Vec<Py<PyDict>>> {
+        self.nav
+            .jump_connections(area_id)
+            .iter()
+            .map(|jump| {
+                let d = PyDict::new(py);
+                d.set_item("target", jump.target)?;
+                let [x, y, z] = jump.takeoff;
+                d.set_item("takeoff", (x, y, z))?;
+                let [x, y, z] = jump.landing;
+                d.set_item("landing", (x, y, z))?;
+                d.set_item("airtime", jump.airtime)?;
+                d.set_item("seconds", jump.seconds)?;
+                Ok(d.unbind())
+            })
+            .collect()
+    }
+
+    #[doc = stub_doc!("NavMesh.travel_time")]
+    fn travel_time(
+        &self,
+        start: &Bound<'_, PyAny>,
+        end: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<f64>> {
+        let (Some(s), Some(e)) = (self.resolve_area_arg(start)?, self.resolve_area_arg(end)?)
+        else {
+            return Ok(None);
+        };
+        Ok(self.nav.travel_time(s, e))
     }
 
     #[doc = stub_doc!("NavMesh.find_path")]
@@ -2191,7 +2274,16 @@ macro_rules! rows {
     )+};
 }
 
+struct KillAssist {
+    tick: i32,
+    attacker_steamid: Option<u64>,
+    victim_steamid: Option<u64>,
+    steamid: u64,
+    flash: bool,
+}
+
 rows! {
+    KillAssist { tick, attacker_steamid, victim_steamid, steamid, flash }
     Round {
         round_num, start_tick, freeze_end_tick, end_tick, official_end_tick, winner,
         winner_side, reason, reason_name, is_knife_round,
@@ -2205,7 +2297,7 @@ rows! {
         assister_entity_id, assister_entity_serial, assister_steamid, assister_name,
         assister_side, assister_x, assister_y, assister_z,
         weapon, headshot, assist_flash, dominated, noscope, penetrated, revenge, thrusmoke,
-        hitgroup, hitgroup_name, is_trade, victim_traded, tick,
+        hitgroup, hitgroup_name, is_trade, victim_traded, traded_death_tick, traded_steamid, tick,
     }
     Damage {
         attacker_entity_id, attacker_entity_serial, attacker_steamid, attacker_name,

@@ -47,6 +47,10 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::geometry::Vec3;
 
+mod movement;
+pub use movement::JumpConnection;
+use movement::{distance, ground_speed};
+
 /// Magic number at the start of a `.nav` file.
 const MAGIC: u32 = 0xFEED_FACE;
 /// Lowest nav-mesh version this parser understands.
@@ -68,11 +72,11 @@ pub struct NavArea {
     pub dynamic_attribute_flags: i64,
     /// Polygon corners, in order, as `[x, y, z]` Hammer-unit positions.
     pub corners: Vec<Vec3>,
-    /// Area IDs reachable directly from this area (may repeat across edges).
+    /// Outgoing polygon-edge connections. Use [`Nav::neighbors`] to include ladders.
     pub connections: Vec<u32>,
-    /// Ladder IDs whose top touches this area.
+    /// IDs of ladders that can be taken up from this area.
     pub ladders_above: Vec<u32>,
-    /// Ladder IDs whose bottom touches this area.
+    /// IDs of ladders that can be taken down from this area.
     pub ladders_below: Vec<u32>,
 }
 
@@ -143,12 +147,14 @@ pub enum PathWeight {
     /// Edge cost is the sum of the two areas' 2D sizes, so crossing large areas
     /// costs more and paths tend to hug smaller, tighter areas.
     Size,
+    /// Estimated time in seconds for a player to move between area centers.
+    TravelTime,
 }
 
 /// A parsed navigation mesh: its areas and the connection graph over them.
 #[derive(Clone, Debug)]
 pub struct Nav {
-    /// Major format version (30–35).
+    /// Major format version (30–36).
     pub version: u32,
     /// Sub-version of the format.
     pub sub_version: u32,
@@ -158,6 +164,17 @@ pub struct Nav {
     pub areas: Vec<NavArea>,
     /// `area_id` → index into [`areas`](Nav::areas).
     index: HashMap<u32, usize>,
+    ladders: HashMap<u32, LadderEnds>,
+    jumps: HashMap<u32, Vec<JumpConnection>>,
+}
+
+/// A ladder can have several dismount areas at either end.
+#[derive(Clone, Debug, Default)]
+struct LadderEnds {
+    top: Vec<u32>,
+    bottom: Vec<u32>,
+    // Top position, bottom position, and climb length from the ladder record.
+    geometry: Option<(Vec3, Vec3, f32)>,
 }
 
 impl Nav {
@@ -222,20 +239,18 @@ impl Nav {
 
         let area_count = r.u32()? as usize;
         let mut areas = Vec::with_capacity(area_count);
-        let mut index = HashMap::with_capacity(area_count);
         for _ in 0..area_count {
-            let area = read_area(&mut r, version, polygons.as_deref())?;
-            index.insert(area.area_id, areas.len());
-            areas.push(area);
+            areas.push(read_area(&mut r, version, polygons.as_deref())?);
         }
 
-        Ok(Nav {
-            version,
-            sub_version,
-            is_analyzed,
-            areas,
-            index,
-        })
+        // Some callers supply only the area section. A complete file has a
+        // ladder count here, including versions that have no ladders.
+        let ladders = if r.pos == data.len() {
+            None
+        } else {
+            Some(read_ladders(&mut r, version)?)
+        };
+        Ok(Self::new(areas, ladders, version, sub_version, is_analyzed))
     }
 
     /// Load and parse a navigation mesh from a `.nav` file.
@@ -252,18 +267,44 @@ impl Nav {
     ///
     /// For programmatic or synthetic navs (e.g. tests, or a mesh assembled from
     /// another source). Version fields are `0` and `is_analyzed` is `false`; if
-    /// two areas share an ID the last one wins in the lookup.
+    /// two areas share an ID the last one wins in the lookup. Opposite ends of
+    /// a ladder are identified by the shared ladder ID on its areas.
     pub fn from_areas(areas: Vec<NavArea>) -> Nav {
-        let mut index = HashMap::with_capacity(areas.len());
-        for (i, a) in areas.iter().enumerate() {
-            index.insert(a.area_id, i);
-        }
+        Self::new(areas, None, 0, 0, false)
+    }
+
+    fn new(
+        areas: Vec<NavArea>,
+        ladders: Option<HashMap<u32, LadderEnds>>,
+        version: u32,
+        sub_version: u32,
+        is_analyzed: bool,
+    ) -> Nav {
+        let index = areas
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.area_id, i))
+            .collect();
+        let ladders = ladders.unwrap_or_else(|| {
+            let mut ends = HashMap::<u32, LadderEnds>::new();
+            for area in &areas {
+                for id in &area.ladders_above {
+                    ends.entry(*id).or_default().bottom.push(area.area_id);
+                }
+                for id in &area.ladders_below {
+                    ends.entry(*id).or_default().top.push(area.area_id);
+                }
+            }
+            ends
+        });
         Nav {
-            version: 0,
-            sub_version: 0,
-            is_analyzed: false,
+            version,
+            sub_version,
+            is_analyzed,
             areas,
             index,
+            ladders,
+            jumps: HashMap::new(),
         }
     }
 
@@ -297,7 +338,7 @@ impl Nav {
         best.map(|(id, _)| id)
     }
 
-    /// Neighbouring area IDs reachable directly from `area_id`, de-duplicated.
+    /// Distinct exits across polygon edges, ladders, and enabled jumps.
     ///
     /// Returns an empty vector if the area has no connections or does not exist.
     pub fn neighbors(&self, area_id: u32) -> Vec<u32> {
@@ -310,6 +351,26 @@ impl Nav {
                 seen.push(c);
             }
         }
+        let climbs = area
+            .ladders_above
+            .iter()
+            .filter_map(|id| self.ladders.get(id))
+            .flat_map(|l| &l.top);
+        let descents = area
+            .ladders_below
+            .iter()
+            .filter_map(|id| self.ladders.get(id))
+            .flat_map(|l| &l.bottom);
+        for &exit in climbs.chain(descents) {
+            if exit != 0
+                && exit != area_id
+                && self.index.contains_key(&exit)
+                && !seen.contains(&exit)
+            {
+                seen.push(exit);
+            }
+        }
+        seen.extend(self.jump_connections(area_id).iter().map(|j| j.target));
         seen
     }
 
@@ -368,6 +429,58 @@ impl Nav {
         self.dijkstra(sources, weight, blocked, None, |_, _| {})
     }
 
+    /// Estimated seconds on the fastest route between two area centers.
+    /// Return `None` for an unknown or unreachable endpoint.
+    pub fn travel_time(&self, start: u32, end: u32) -> Option<f64> {
+        self.area(end)?;
+        self.dijkstra(
+            &[start],
+            PathWeight::TravelTime,
+            &HashSet::new(),
+            Some(end),
+            |_, _| {},
+        )
+        .get(&end)
+        .copied()
+    }
+
+    fn edge_seconds(&self, a: &NavArea, b: &NavArea) -> f64 {
+        let (ca, cb) = (a.centroid(), b.centroid());
+        let (sa, sb) = (ground_speed(self.version, a), ground_speed(self.version, b));
+        // Split the center-to-center walk equally between the two surfaces.
+        let mut best = if a.connections.contains(&b.area_id) {
+            distance(ca, cb) * 0.5 * (sa.recip() + sb.recip())
+        } else {
+            f64::INFINITY
+        };
+        for (ids, up) in [(&a.ladders_above, true), (&a.ladders_below, false)] {
+            for ladder in ids.iter().filter_map(|id| self.ladders.get(id)) {
+                let exits = if up { &ladder.top } else { &ladder.bottom };
+                if !exits.contains(&b.area_id) {
+                    continue;
+                }
+                let time = match ladder.geometry {
+                    Some((top, bottom, length)) => {
+                        let (entry, exit) = if up { (bottom, top) } else { (top, bottom) };
+                        distance(ca, entry) / sa
+                            + f64::from(length) / 200.0
+                            + distance(exit, cb) / sb
+                    }
+                    None => distance(ca, cb) / 200.0,
+                };
+                best = best.min(time);
+            }
+        }
+        for jump in self
+            .jump_connections(a.area_id)
+            .iter()
+            .filter(|j| j.target == b.area_id)
+        {
+            best = best.min(jump.seconds);
+        }
+        best
+    }
+
     /// Dijkstra over area IDs from every known, unblocked source at cost 0,
     /// never entering `blocked` areas and stopping once `target` is settled.
     /// Reports each improved route as (area, predecessor) and returns its costs.
@@ -423,6 +536,10 @@ impl Nav {
     fn edge_cost(&self, a: u32, b: u32, weight: PathWeight) -> f64 {
         match weight {
             PathWeight::Hops => 1.0,
+            PathWeight::TravelTime => match (self.area(a), self.area(b)) {
+                (Some(a), Some(b)) => self.edge_seconds(a, b),
+                _ => f64::INFINITY,
+            },
             PathWeight::Distance => {
                 let (ca, cb) = match (self.area(a), self.area(b)) {
                     (Some(a), Some(b)) => (a.centroid(), b.centroid()),
@@ -496,6 +613,35 @@ fn read_polygons(r: &mut Reader, version: u32) -> Result<Vec<Vec<Vec3>>> {
         polygons.push(poly);
     }
     Ok(polygons)
+}
+
+/// Read the dismount areas from the ladder table that follows the area records.
+fn read_ladders(r: &mut Reader, version: u32) -> Result<HashMap<u32, LadderEnds>> {
+    let count = r.u32()?;
+    let mut ladders = HashMap::new();
+    for _ in 0..count {
+        let id = r.u32()?;
+        r.skip(4)?; // width
+        let (top_pos, bottom_pos, length) = (r.vec3()?, r.vec3()?, r.f32()?);
+        r.skip(4)?; // direction
+        let geometry = (length.is_finite()
+            && length > 0.
+            && top_pos.into_iter().chain(bottom_pos).all(f32::is_finite))
+        .then_some((top_pos, bottom_pos, length));
+        let top = (0..4).map(|_| r.u32()).collect::<Result<_>>()?;
+        // Versions 33 and later also store the left and right bottom areas.
+        let bottom_count = if version >= 33 { 3 } else { 1 };
+        let bottom = (0..bottom_count).map(|_| r.u32()).collect::<Result<_>>()?;
+        ladders.insert(
+            id,
+            LadderEnds {
+                top,
+                bottom,
+                geometry,
+            },
+        );
+    }
+    Ok(ladders)
 }
 
 /// Read a single area record.
@@ -782,6 +928,14 @@ mod tests {
     }
 
     fn encode_nav_version(version: u32, areas: &[(u32, [Vec3; 4], &[u32])]) -> Vec<u8> {
+        encode_area_section(version, areas, &[])
+    }
+
+    fn encode_area_section(
+        version: u32,
+        areas: &[(u32, [Vec3; 4], &[u32])],
+        ladder_ids: &[(u32, &[u32], &[u32])],
+    ) -> Vec<u8> {
         let mut b = Vec::new();
         let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
         let push_i64 = |b: &mut Vec<u8>, v: i64| b.extend_from_slice(&v.to_le_bytes());
@@ -844,8 +998,17 @@ mod tests {
                 push_u32(&mut b, 0); // no connections on remaining edges
             }
             b.extend_from_slice(&[0u8; 5]); // legacy hiding/encounter counts
-            push_u32(&mut b, 0); // ladders_above count
-            push_u32(&mut b, 0); // ladders_below count
+            let (_, up, down) = ladder_ids
+                .iter()
+                .find(|(id, _, _)| id == area_id)
+                .copied()
+                .unwrap_or((0, &[], &[]));
+            for ids in [up, down] {
+                push_u32(&mut b, ids.len() as u32);
+                for &id in ids {
+                    push_u32(&mut b, id);
+                }
+            }
         }
         b
     }
@@ -891,6 +1054,73 @@ mod tests {
         assert_eq!(nav.neighbors(1), vec![2]);
         assert_eq!(nav.find_area([0.5, 0.5, 0.0]), Some(1));
         assert_eq!(nav.find_path(1, 2, PathWeight::Distance), vec![1, 2]);
+    }
+
+    #[test]
+    fn ladder_routes_use_recorded_exits_and_preserve_direction() {
+        for version in [32, 33, 36] {
+            let mut bytes = encode_area_section(
+                version,
+                &[
+                    (587, square(0.0, 0.0, 0.0), &[]),
+                    (609, square(0.0, 0.0, 100.0), &[587]),
+                    (8, square(1.0, 0.0, 0.0), &[]),
+                    (9, square(1.0, 0.0, 100.0), &[]),
+                ],
+                &[(587, &[1], &[]), (609, &[], &[1])],
+            );
+            bytes.extend(1u32.to_le_bytes()); // one ladder
+            bytes.extend(1u32.to_le_bytes()); // ladder ID
+            // Two 10-unit approaches and a 100-unit climb.
+            for v in [32.0_f32, 10.5, 0.5, 100., 10.5, 0.5, 0., 100.] {
+                bytes.extend(v.to_le_bytes());
+            }
+            bytes.extend(0u32.to_le_bytes()); // facing
+            for area_id in [609u32, 9, 609, 0, 587] {
+                bytes.extend(area_id.to_le_bytes());
+            }
+            if version >= 33 {
+                bytes.extend(8u32.to_le_bytes()); // additional bottom exit
+                bytes.extend(999u32.to_le_bytes()); // unresolved exit
+            }
+            let nav = Nav::from_bytes(&bytes).unwrap();
+            assert_eq!(nav.neighbors(587), [609, 9]);
+            assert!(nav.neighbors(9).is_empty()); // can dismount here, cannot enter here
+            assert_eq!(nav.find_path(587, 609, PathWeight::Distance), [587, 609]);
+            assert_eq!(nav.find_path(609, 587, PathWeight::Hops), [609, 587]);
+            assert!((nav.travel_time(587, 609).unwrap() - 0.58).abs() < 1e-9);
+            // The reverse direction also has a faster polygon connection.
+            assert_eq!(nav.travel_time(609, 587), Some(0.4));
+            let expected = if version >= 33 {
+                vec![587, 8]
+            } else {
+                vec![587]
+            };
+            assert_eq!(nav.neighbors(609), expected);
+            let costs =
+                nav.multi_source_distances(&[587], PathWeight::Distance, &HashSet::from([9]));
+            assert_eq!(costs[&609], 100.0);
+            assert!(!costs.contains_key(&9));
+            assert!(Nav::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn area_only_mesh_pairs_opposite_ends_of_each_ladder() {
+        let bytes = encode_area_section(
+            35,
+            &[
+                (1, square(0.0, 0.0, 0.0), &[]),
+                (2, square(0.0, 0.0, 40.0), &[]),
+                (3, square(0.0, 0.0, 80.0), &[]),
+            ],
+            &[(1, &[7], &[]), (2, &[8], &[7]), (3, &[], &[8])],
+        );
+        let nav = Nav::from_bytes(&bytes).unwrap();
+        assert_eq!(nav.find_path(1, 3, PathWeight::Hops), [1, 2, 3]);
+        assert_eq!(nav.travel_time(1, 3), Some(0.4));
+        let rebuilt = Nav::from_areas(nav.areas);
+        assert_eq!(rebuilt.find_path(3, 1, PathWeight::Hops), [3, 2, 1]);
     }
 
     #[test]

@@ -12,7 +12,9 @@ def square(x: float, y: float, z: float = 0.0) -> Square:
     return [(x, y, z), (x + 1, y, z), (x + 1, y + 1, z), (x, y + 1, z)]
 
 
-def write_nav(path: Path, areas: list[tuple[int, Square, list[int]]]) -> None:
+def write_nav(
+    path: Path, areas: list[tuple[int, Square, list[int]]], *, flags: dict[int, int] | None = None
+) -> None:
     """Write a version-35 nav file with all connections on the first edge.
 
     Each area has an ID, four corners, and a list of neighbor IDs.
@@ -39,7 +41,7 @@ def write_nav(path: Path, areas: list[tuple[int, Square, list[int]]]) -> None:
     buf += struct.pack("<I", len(areas))  # area_count
     for i, (area_id, _, conns) in enumerate(areas):
         buf += struct.pack("<I", area_id)
-        buf += struct.pack("<q", 0)  # dynamic_attribute_flags
+        buf += struct.pack("<q", (flags or {}).get(area_id, 0))
         buf += struct.pack("<B", 0)  # hull_index
         buf += struct.pack("<I", i)  # polygon_index
         buf += struct.pack("<I", 0)  # skip
@@ -54,9 +56,11 @@ def write_nav(path: Path, areas: list[tuple[int, Square, list[int]]]) -> None:
     path.write_bytes(buf)
 
 
-def write_mesh(path: Path, verts: list[Point], tris: list[tuple[int, int, int]]) -> None:
+def write_mesh(
+    path: Path, verts: list[Point], tris: list[tuple[int, int, int]], *, magic: bytes = b"AWMH"
+) -> None:
     """Write a mesh file from vertices and triangle indices."""
-    buf = bytearray(b"AWMH")
+    buf = bytearray(magic)
     buf += struct.pack("<III", 1, len(verts), len(tris))
     for v in verts:
         buf += struct.pack("<fff", *v)

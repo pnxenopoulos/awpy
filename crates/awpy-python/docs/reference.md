@@ -161,20 +161,16 @@ player is treated as having played every round, so KAST / ADR denominators are t
 match's round count and players who join or leave mid-match are approximate.
 
 - **Kills / deaths** — enemy kills (suicides and team kills excluded) and deaths.
-- **Assists** — the game's recorded assister, plus teammates whose enemy blind
-  is still active at the kill. Each player receives at most one assist per kill.
-  The killer cannot also receive an assist.
-- **Flash assists** (`flash_assists`) — recorded flash assists and active blind
-  matches. These are a subset of assists. Several players can assist one kill.
-  Blind matches must use the same round and victim pawn (when its ID and serial
-  are available). Timing uses the demo's tick rate.
+- **Assists** (`assists`). Each assister in the {ref}`kill assist table <kill-assists>` counts once per kill.
+  Several teammates can assist the same kill.
+- **Flash assists** (`flash_assists`). These assists have `flash=True`.
+  For an active flash, Awpy checks the victim and the round. It checks the pawn ID and serial when available.
+  Flash duration uses the demo's tick rate.
 - **Headshot %** (`headshot_pct`) — `headshot_kills / kills × 100` (0 with no
   kills).
 - **Opening kill / death** — the attacker / victim of the **first** kill of a
   round.
-- **Traded death** — each revenge kill trades only the earliest qualifying
-  teammate death within 5.25 seconds. Each death can be traded once.
-  The matched death has `victim_traded` in `kills`; the revenge kill has `is_trade`.
+- **Traded deaths** (`traded_deaths`). Count the player's deaths that have `victim_traded=True` in `demo.kills`.
 - **KAST** — the percentage of rounds in which the player got a **K**ill, an
   **A**ssist, **S**urvived (was not killed), or was **T**raded.
 - **ADR** — recorded enemy damage per round. Each hit uses `dmg_health`, capped
@@ -183,6 +179,8 @@ match's round count and players who join or leave mid-match are approximate.
   Team, self, and world damage are excluded. Health rounding adds no damage.
 - **Multi-kill rounds** (`multikill_2k` … `multikill_5k`) — rounds with exactly
   2 / 3 / 4 / 5-or-more kills.
+
+The win probability model calculates player Win Probability Added (WPA). See {ref}`WPA components and units <player-wpa>`.
 
 #### Clutches
 

@@ -289,7 +289,7 @@ pub struct Kill {
 
     pub weapon: String,
     pub headshot: bool,
-    /// Whether the assist was a flash assist (assister blinded the victim).
+    /// True if the game recorded a flash assist on this kill.
     pub assist_flash: bool,
     pub dominated: i32,
     pub noscope: bool,
@@ -299,12 +299,13 @@ pub struct Kill {
     pub hitgroup: i32,
     pub hitgroup_name: String,
 
-    /// Whether this kill **is** a trade — the attacker killed someone who had
-    /// just killed one of the attacker's teammates, within the trade window.
-    /// See [`trade_flags`].
+    /// True if [`trade_flags`] matches this revenge kill to a teammate's death.
     pub is_trade: bool,
-    /// Whether this kill's **victim was traded** — a teammate of the victim
-    /// killed this attacker within the trade window. This is the flag behind
+    /// Tick of the teammate's death that this kill trades.
+    pub traded_death_tick: Option<i32>,
+    /// Steam ID of the teammate who died in the matched kill.
+    pub traded_steamid: Option<u64>,
+    /// True if a teammate traded this victim. See
     /// [`PlayerStats::traded_deaths`](crate::stats::PlayerStats::traded_deaths).
     pub victim_traded: bool,
 }
@@ -318,23 +319,24 @@ pub(crate) fn trade_ticks(tickrate: f32) -> i32 {
     (TRADE_SECONDS * tickrate).round() as i32
 }
 
-/// Classify every kill as a trade and/or a traded death.
+/// Return `(is_trade, victim_traded)` for each kill in input order.
 ///
-/// A death is **traded** when the killer is themselves killed by a teammate of
-/// the victim within `trade_ticks`. The revenge kill **is a trade**. The two
-/// flags are duals: whenever kill *A* has `victim_traded`, the kill *B* that
-/// avenged it has `is_trade`.
-///
-/// Returns `(is_trade, victim_traded)` per kill, positionally matching `kills`
-/// (which need not be sorted). A kill with an unresolved attacker or victim side
-/// can neither trade nor be traded, since there is no team to compare against.
-///
-/// Each revenge kill trades only the earliest qualifying death. Each death
-/// can be traded once. Equal-tick deaths use input order. The two flag totals
-/// are equal; a kill can have both flags.
+/// A revenge kill matches the earliest eligible teammate death on an earlier
+/// tick within `trade_ticks`. Each death can have one match. Input order
+/// determines priority for deaths on the same tick. A kill can have both flags.
 pub fn trade_flags(kills: &[Kill], trade_ticks: i32) -> Vec<(bool, bool)> {
     let mut flags = vec![(false, false); kills.len()];
+    for (death, revenge) in trade_pairs(kills, trade_ticks) {
+        flags[death].1 = true;
+        flags[revenge].0 = true;
+    }
+    flags
+}
 
+/// Return matched (death, revenge) indices in the original kill slice.
+fn trade_pairs(kills: &[Kill], trade_ticks: i32) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let mut used = vec![false; kills.len()];
     // Indices in tick order, so the window scan can stop at the first kill past
     // the window instead of walking the whole match.
     let mut order: Vec<usize> = (0..kills.len()).collect();
@@ -355,18 +357,18 @@ pub fn trade_flags(kills: &[Kill], trade_ticks: i32) -> Vec<(bool, bool)> {
                 break;
             }
             // Deaths are visited oldest first; do not reuse their revenge kill.
-            if !flags[j].0
+            if !used[j]
                 && revenge.tick > death.tick
                 && revenge.victim_steamid == Some(killer)
                 && revenge.attacker_side.as_ref() == Some(victim_side)
             {
-                flags[i].1 = true; // this death was traded
-                flags[j].0 = true; // and that kill is the trade
+                used[j] = true;
+                pairs.push((i, j));
                 break;
             }
         }
     }
-    flags
+    pairs
 }
 
 /// A single damage instance, from a `player_hurt` game event, enriched with the
@@ -1842,10 +1844,12 @@ impl Parser {
         let mut segment = merge_event_segments(parts);
         if selection.kills {
             // A trade can cross a segment boundary. Classify the ordered union once.
-            let flags = trade_flags(&segment.events.kills, trade_ticks(self.tickrate()));
-            for (kill, (is_trade, victim_traded)) in segment.events.kills.iter_mut().zip(flags) {
-                kill.is_trade = is_trade;
-                kill.victim_traded = victim_traded;
+            let kills = &mut segment.events.kills;
+            for (death, revenge) in trade_pairs(kills, trade_ticks(self.tickrate())) {
+                kills[death].victim_traded = true;
+                kills[revenge].is_trade = true;
+                kills[revenge].traded_death_tick = Some(kills[death].tick);
+                kills[revenge].traded_steamid = kills[death].victim_steamid;
             }
         }
         Ok((segment.events, segment.rounds, segment.players))

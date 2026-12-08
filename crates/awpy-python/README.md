@@ -88,12 +88,13 @@ demo = Demo("match.dem")
 model = win_prob.load_model("kumo-round-end/v1.0.0")
 round_num, tick = demo.rounds.select("round_num", "freeze_end_tick").drop_nulls().row(0)
 print(model.predict(demo, ticks=tick))
+print(model.wpa(demo, round_num=round_num))
 fig, _ = plot.round_win_probability(demo, round_num, model=model)
 fig.savefig("round-win.png")
 ```
 
-For player WPA and model options, see the
-[win probability guide](https://awpy.readthedocs.io/en/latest/win-prob.html).
+Use `model.wpa_events()` with the same demo and round to see each player's or team's share.
+The [win probability guide](https://awpy.readthedocs.io/en/latest/win-prob.html) explains the five WPA components.
 
 ## Use the Awpy command line
 

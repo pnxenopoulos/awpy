@@ -116,6 +116,26 @@ def test_clear_removes_an_installed_release(asset_cache: Path, stub_release: Pat
     assert not (asset_cache / "9").exists()
 
 
+def test_update_installs_callouts_when_listed(asset_cache: Path, stub_release: Path) -> None:
+    (stub_release / "manifest.json").write_text('{"artifacts": {"callouts.json": {}}}')
+    (stub_release / "callouts.json").write_text('{"de_inferno": []}')
+    directory = data.update(9)
+    assert (directory / "callouts.json").read_bytes() == (
+        stub_release / "callouts.json"
+    ).read_bytes()
+
+
+def test_update_installs_player_collision_when_listed(
+    asset_cache: Path, stub_release: Path
+) -> None:
+    (stub_release / "manifest.json").write_text('{"artifacts": {"movement.zip": {}}}')
+    with zipfile.ZipFile(stub_release / "movement.zip", "w") as archive:
+        archive.writestr("de_mirage.movement", b"AWMV-mesh")
+    release = data.update(9)
+    assert data.movement_path("de_mirage", 9) == release / "movement/de_mirage.movement"
+    assert (release / "movement/de_mirage.movement").read_bytes() == b"AWMV-mesh"
+
+
 def test_update_targets_latest_release_not_newest_cached(
     asset_cache: Path, stub_release: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,10 +1,11 @@
 """Encounter detection, player attribution, and public search options."""
 
+from pathlib import Path
 from unittest.mock import Mock
 
 import polars as pl
 import pytest
-from awpy import WEAPONS, encounters
+from awpy import WEAPONS, Demo, encounters
 from awpy.encounters import _Contact, _infer_shots, _split_round
 
 
@@ -13,11 +14,10 @@ def test_weapons_are_short_primary_and_secondary_names():
     assert {"weapon_ak47", "hegrenade", "knife"}.isdisjoint(WEAPONS)
 
 
-def test_join_preserves_the_earlier_duel():
+def test_join_continues_the_earlier_duel():
     fights = _split_round({10: [_Contact(1, 2)], 12: [_Contact(3, 2)]}, {}, end=13, gap=4)
     assert [(f.members, f.start, f.end, f.reason) for f in fights] == [
-        ({1, 2}, 10, 10, "membership_change"),
-        ({1, 2, 3}, 12, 12, "round_end"),
+        ({1, 2, 3}, 10, 12, "round_end"),
     ]
 
 
@@ -41,10 +41,160 @@ def test_only_gaps_longer_than_the_limit_split_a_duel():
     ]
 
 
-def test_expired_contact_splits_a_surviving_group():
+def test_expired_contact_preserves_a_surviving_group():
     attacks = {10: [_Contact(1, 2), _Contact(3, 2)], 12: [_Contact(1, 2)], 13: [_Contact(1, 2)]}
     fights = _split_round(attacks, {}, end=13, gap=2)
-    assert [(f.members, f.start, f.end) for f in fights] == [({1, 2, 3}, 10, 12), ({1, 2}, 13, 13)]
+    assert [(f.members, f.start, f.end) for f in fights] == [({1, 2, 3}, 10, 13)]
+
+
+def test_former_participant_can_start_an_independent_fight():
+    attacks = {
+        10: [_Contact(1, 2), _Contact(3, 2)],
+        12: [_Contact(1, 2)],
+        13: [_Contact(4, 3, kill=True)],
+        14: [_Contact(1, 2)],
+    }
+    fights = _split_round(attacks, {13: {3}}, end=14, gap=2)
+    assert [(f.members, f.start, f.end, f.reason) for f in fights] == [
+        ({1, 2, 3}, 10, 14, "round_end"),
+        ({3, 4}, 13, 13, "death"),
+    ]
+
+
+def test_contact_between_two_fights_does_not_merge_their_histories():
+    attacks = {10: [_Contact(1, 2), _Contact(3, 4)], 12: [_Contact(1, 4)]}
+    fights = _split_round(attacks, {}, end=12, gap=2)
+    assert [(f.members, f.start, f.end, f.reason) for f in fights] == [
+        ({1, 2}, 10, 10, "membership_change"),
+        ({3, 4}, 10, 10, "membership_change"),
+        ({1, 4}, 12, 12, "round_end"),
+    ]
+
+
+def test_two_duels_become_independent_when_their_connecting_contact_expires():
+    duels = [_Contact(1, 2), _Contact(3, 4)]
+    fights = _split_round({10: [*duels, _Contact(1, 4)], 12: duels, 13: duels}, {}, 13, 2)
+    assert [(f.members, f.start, f.end) for f in fights] == [
+        ({1, 2, 3, 4}, 10, 12),
+        ({1, 2}, 13, 13),
+        ({3, 4}, 13, 13),
+    ]
+
+
+def test_late_joiner_shots_only_count_while_engaged(encounter_demo, monkeypatch):
+    hit = encounter_demo.damages[1]
+    hits = pl.concat(
+        [
+            hit.with_columns(
+                tick=pl.lit(tick, pl.Int32), attacker_steamid=pl.lit(player, pl.UInt64)
+            )
+            for tick, player in [(14, 1), (16, 3), (18, 1), (20, 1), (22, 3)]
+        ]
+    )
+    shots = encounter_demo.shots.head(1).with_columns(steamid=pl.lit(3, pl.UInt64))
+    monkeypatch.setattr(encounter_demo, "damages", hits)
+    monkeypatch.setattr(encounter_demo, "kills", encounter_demo.kills.clear())
+    monkeypatch.setattr(
+        encounter_demo,
+        "shots",
+        pl.concat([shots.with_columns(tick=pl.lit(t, pl.Int32)) for t in (14, 16, 18, 20, 22)]),
+    )
+    fights, players = encounters.find(encounter_demo, max_gap_seconds=2 / 64)
+    assert fights.height == 1
+    assert players.filter(pl.col("steamid") == 3)["shots_fired"].item() == 3
+
+
+def test_bestia_imperial_dust2_round_one():
+    path = Path(__file__).resolve().parents[3] / "bestia-vs-imperial-m2-dust2.dem"
+    if not path.is_file():
+        pytest.skip("local BESTIA–Imperial Dust 2 recording is unavailable")
+    fights, players = Demo(path).encounters()
+    opening = fights.filter((pl.col("round_num") == 1) & (pl.col("start_tick") <= 9347))
+    assert opening.select("start_tick", "end_tick", "n_players", "kills", "end_reason").rows() == [
+        (9234, 9347, 3, 1, "death")
+    ]
+    roster = players.filter(pl.col("encounter_id") == opening["encounter_id"].item())
+    assert roster.sort("name").select("name", "kills", "died").rows() == [
+        ("nacho", 0, False),
+        ("tomaszin", 1, False),
+        ("vini", 0, True),
+    ]
+    first = fights.filter(pl.col("round_num") == 1)
+    assert first.height == 9
+    for start, end, kills, trades, names in [
+        (10023, 10112, 2, 1, ["decenty", "timo", "tomaszin"]),
+        (12466, 12594, 1, 0, ["chelo", "nacho"]),
+    ]:
+        (row,) = first.filter(pl.col("start_tick") == start).to_dicts()
+        assert (row["end_tick"], row["kills"], row["trades"]) == (end, kills, trades)
+        assert (
+            sorted(players.filter(pl.col("encounter_id") == row["encounter_id"])["name"]) == names
+        )
+
+
+def test_trade_chain_links_only_its_own_kills_across_gaps():
+    attacks = {
+        10: [_Contact(1, 2, kill=True)],
+        14: [_Contact(7, 8, kill=True)],
+        20: [_Contact(3, 1, kill=True, trade_for=(10, 2))],
+        28: [_Contact(4, 3, kill=True, trade_for=(20, 1))],
+    }
+    deaths = {10: {2}, 14: {8}, 20: {1}, 28: {3}}
+    fights = _split_round(attacks, deaths, end=30, gap=3)
+    assert [(f.start, f.end, f.trades, f.deaths) for f in fights] == [
+        (10, 28, 2, {1, 2, 3}),
+        (14, 14, 0, {8}),
+    ]
+    assert [sum(c.kill for c in f.contacts) for f in fights] == [3, 1]
+    assert len(_split_round(attacks, deaths, end=30, gap=0)) == 4
+
+
+def test_killer_can_engage_the_next_opponent():
+    attacks = {
+        10: [_Contact(1, 2, kill=True)],
+        12: [_Contact(3, 1)],
+        14: [_Contact(1, 3, kill=True)],
+        18: [_Contact(1, 4, kill=True)],
+    }
+    fights = _split_round(attacks, {10: {2}, 14: {3}, 18: {4}}, end=20, gap=2)
+    assert [(f.start, f.end, f.deaths, f.trades) for f in fights] == [
+        (10, 14, {2, 3}, 0),
+        (18, 18, {4}, 0),
+    ]
+    assert fights[0].windows[1] == [(10, 10), (11, 14)]
+
+
+def test_death_preserves_a_surviving_pair():
+    attacks = {
+        10: [_Contact(1, 2), _Contact(1, 3)],
+        11: [_Contact(1, 2, kill=True)],
+        12: [_Contact(1, 3, kill=True)],
+    }
+    (fight,) = _split_round(attacks, {11: {2}, 12: {3}}, end=15, gap=2)
+    assert (fight.start, fight.end, fight.deaths) == (10, 12, {2, 3})
+
+
+@pytest.mark.parametrize(
+    ("shots", "expected"),
+    [
+        ({1: [13, 16], 2: [14, 17]}, 1),
+        ({1: [13, 16]}, 2),
+        ({1: [11], 2: [12]}, 2),
+        ({1: [19], 2: [19]}, 2),
+    ],
+)
+def test_fire_between_hits_needs_both_opponents_throughout(shots, expected):
+    contacts = {10: [_Contact(1, 2)], 19: [_Contact(2, 1)]}
+    fights = _split_round(contacts, {}, end=30, gap=4, shots=shots)
+    assert len(fights) == expected
+    assert sum(len(f.contacts) for f in fights) == 2
+    assert fights[-1].end == 19
+
+
+def test_shots_do_not_bridge_a_change_of_opponent():
+    contacts = {10: [_Contact(1, 2)], 15: [_Contact(1, 3)], 20: [_Contact(2, 1)]}
+    fights = _split_round(contacts, {}, end=30, gap=4, shots={1: [13, 17], 2: [13, 17]})
+    assert [f.members for f in fights] == [{1, 2}, {1, 3}, {1, 2}]
 
 
 def test_posthumous_damage_cannot_reopen_a_fight():

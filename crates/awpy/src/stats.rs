@@ -27,7 +27,7 @@
 //! KAST and ADR is the match's total round count. Players who join or leave
 //! mid-match are therefore approximate.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::datasets::{Blind, Damage, EventDatasets, Kill, Round, Shot, trade_flags, trade_ticks};
 use crate::demo::Parser;
@@ -561,12 +561,10 @@ pub fn player_stats(
     )
 }
 
-/// Compute stats with an explicit tick rate for flash-assist timing.
+/// Calculate player statistics with the specified tick rate.
 ///
-/// Recorded assisters and qualifying flash throwers each receive one assist per
-/// kill. Flash assists require an active enemy blind in the same round; the
-/// victim's full pawn identity is checked when available. Invalid tick rates
-/// use the CS2 default of 64 ticks per second.
+/// [`kill_assists`] identifies the assisters. If the tick rate is invalid,
+/// Awpy uses 64 ticks per second for flash duration.
 #[allow(clippy::too_many_arguments)]
 pub fn player_stats_at_tickrate(
     kills: &[Kill],
@@ -591,6 +589,94 @@ pub fn player_stats_at_tickrate(
     .finish()
 }
 
+/// Assister Steam IDs in ascending order. Each value contains the name and flash assist flag.
+pub type KillAssisters<'a> = BTreeMap<u64, (Option<&'a String>, bool)>;
+
+/// Return one map of assisters per input kill, in input order.
+///
+/// Include the recorded assister and teammates whose flash still blinds the victim at death.
+/// A flash must affect the same victim in the same round. Use the pawn ID and serial
+/// when both events supply them. Count each assister once per kill.
+pub fn kill_assists<'a>(
+    kills: &'a [Kill],
+    blinds: &'a [Blind],
+    rounds: &[Round],
+    tickrate: f32,
+) -> Vec<KillAssisters<'a>> {
+    let tickrate = f64::from(valid_tickrate(tickrate));
+    let starts = round_starts(rounds);
+    let freezes = freeze_windows(rounds);
+    let counted_round = |tick| round_of(tick, &starts, &freezes);
+    let mut blinds_by_victim: HashMap<u64, Vec<(usize, &Blind)>> = HashMap::new();
+    for blind in blinds {
+        if let Some(victim) = blind.victim_steamid
+            && let Some(round) = counted_round(blind.tick)
+            && blind.duration.is_finite()
+            && blind.duration > 0.0
+        {
+            blinds_by_victim
+                .entry(victim)
+                .or_default()
+                .push((round, blind));
+        }
+    }
+    kills
+        .iter()
+        .map(|k| {
+            let Some(round) = counted_round(k.tick) else {
+                return BTreeMap::new();
+            };
+            // Keep the game's assister, then add active flash throwers. The event
+            // can name a different player from the one observed blinding the victim.
+            let mut assisters = BTreeMap::new();
+            if let Some(assister) = k.assister_steamid
+                && Some(assister) != k.attacker_steamid
+                && Some(assister) != k.victim_steamid
+                && !matches!((&k.assister_side, &k.victim_side), (Some(s), Some(v)) if s == v)
+            {
+                assisters.insert(assister, (k.assister_name.as_ref(), k.assist_flash));
+            }
+            if let Some(victim) = k.victim_steamid
+                && k.attacker_steamid
+                    .is_some_and(|attacker| attacker != victim)
+                && is_confirmed_enemy(k.attacker_side.as_deref(), k.victim_side.as_deref())
+            {
+                for &(blind_round, blind) in blinds_by_victim.get(&victim).into_iter().flatten() {
+                    let Some(thrower) = blind.attacker_steamid else {
+                        continue;
+                    };
+                    let elapsed = (f64::from(k.tick) - f64::from(blind.tick)) / tickrate;
+                    let different_pawn = k
+                        .victim_entity_id
+                        .zip(k.victim_entity_serial)
+                        .zip(blind.victim_entity_id.zip(blind.victim_entity_serial))
+                        .is_some_and(|(kill_pawn, blind_pawn)| kill_pawn != blind_pawn);
+                    if blind_round != round
+                        || elapsed < 0.0
+                        || elapsed >= f64::from(blind.duration)
+                        || different_pawn
+                        || Some(thrower) == k.attacker_steamid
+                        || thrower == victim
+                        || blind.attacker_side != k.attacker_side
+                    {
+                        continue;
+                    }
+                    assisters
+                        .entry(thrower)
+                        .and_modify(|(name, flash)| {
+                            *flash = true;
+                            if name.is_none() {
+                                *name = blind.attacker_name.as_ref();
+                            }
+                        })
+                        .or_insert((blind.attacker_name.as_ref(), true));
+                }
+            }
+            assisters
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_stats(
     kills: &[Kill],
@@ -602,7 +688,6 @@ fn collect_stats(
     exclude_knife_rounds: bool,
     tickrate: f32,
 ) -> PlayerStatsAccumulator {
-    let tickrate = f64::from(valid_tickrate(tickrate));
     let total_rounds = rounds.len();
     // Knife rounds don't count toward the score, so their kills / deaths /
     // assists / damage — and the rounds themselves in every denominator — are
@@ -634,20 +719,7 @@ fn collect_stats(
 
     let mut acc: HashMap<u64, Acc> = HashMap::new();
     let mut round_has_opening: HashSet<usize> = HashSet::new();
-    let mut blinds_by_victim: HashMap<u64, Vec<(usize, &Blind)>> = HashMap::new();
-    for blind in blinds {
-        if let Some(victim) = blind.victim_steamid
-            && let Some(round) = counted_round(blind.tick)
-            && blind.duration.is_finite()
-            && blind.duration > 0.0
-        {
-            blinds_by_victim
-                .entry(victim)
-                .or_default()
-                .push((round, blind));
-        }
-    }
-    let mut assisters: HashMap<u64, (Option<&String>, bool)> = HashMap::new();
+    let assists = kill_assists(kills, blinds, rounds, tickrate);
 
     for &i in &order {
         let k = &kills[i];
@@ -684,53 +756,7 @@ fn collect_stats(
             }
         }
 
-        // Keep the game's assister, then add active flash throwers. The event
-        // can name a different player from the one observed blinding the victim.
-        assisters.clear();
-        if let Some(assister) = k.assister_steamid
-            && Some(assister) != k.attacker_steamid
-            && Some(assister) != k.victim_steamid
-            && !matches!((&k.assister_side, &k.victim_side), (Some(s), Some(v)) if s == v)
-        {
-            assisters.insert(assister, (k.assister_name.as_ref(), k.assist_flash));
-        }
-        if let Some(victim) = k.victim_steamid
-            && k.attacker_steamid
-                .is_some_and(|attacker| attacker != victim)
-            && is_confirmed_enemy(k.attacker_side.as_deref(), k.victim_side.as_deref())
-        {
-            for &(blind_round, blind) in blinds_by_victim.get(&victim).into_iter().flatten() {
-                let Some(thrower) = blind.attacker_steamid else {
-                    continue;
-                };
-                let elapsed = (f64::from(k.tick) - f64::from(blind.tick)) / tickrate;
-                let different_pawn = k
-                    .victim_entity_id
-                    .zip(k.victim_entity_serial)
-                    .zip(blind.victim_entity_id.zip(blind.victim_entity_serial))
-                    .is_some_and(|(kill_pawn, blind_pawn)| kill_pawn != blind_pawn);
-                if blind_round != round
-                    || elapsed < 0.0
-                    || elapsed >= f64::from(blind.duration)
-                    || different_pawn
-                    || Some(thrower) == k.attacker_steamid
-                    || thrower == victim
-                    || blind.attacker_side != k.attacker_side
-                {
-                    continue;
-                }
-                assisters
-                    .entry(thrower)
-                    .and_modify(|(name, flash)| {
-                        *flash = true;
-                        if name.is_none() {
-                            *name = blind.attacker_name.as_ref();
-                        }
-                    })
-                    .or_insert((blind.attacker_name.as_ref(), true));
-            }
-        }
-        for (&assister, &(name, flash)) in &assisters {
+        for (&assister, &(name, flash)) in &assists[i] {
             let a = acc.entry(assister).or_default();
             a.note_name(name);
             a.assists += 1;
