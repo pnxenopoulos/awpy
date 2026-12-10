@@ -185,7 +185,7 @@ class RoundEndModel:
         round_num: int | None = None,
         part: int | None = None,
     ) -> pl.DataFrame:
-        """Return the WPA that each player or team receives from an attack or a bomb plant.
+        """Return player and team WPA shares for combat, bomb events, and clock expiries.
 
         Args:
             demo: CS2 demo to score.
@@ -198,6 +198,14 @@ class RoundEndModel:
             Combat rows can include ``attacker_steamid`` and ``victim_steamid``.
             The ``side``, ``steamid``, and ``role`` identify the recipient.
             A null ``steamid`` identifies a team share. The ``category`` gives the WPA component.
+            Ordinary kills and hits both contribute to ``damage``. At a standalone plant,
+            each identified CT receives an equal ``plant_defender`` share, including dead CTs.
+            A completed defuse brings CT win probability to 100%. The CT roster splits the gain
+            and the T roster splits the loss. A bomb explosion divides its terminal swing among
+            survivors on both sides just before the blast. All three bomb events use ``bomb``.
+            A round-winning kill receives the remaining swing, including flash and trade shares.
+            On clock expiry, survivors on both sides split the change since the round's last scored
+            event, or freeze end if it had none. Its ``related_tick`` gives that baseline.
             For trade recovery, ``related_tick`` gives the earlier death tick.
             For plant support, ``evidence`` and ``related_tick`` identify the supporting action.
 
@@ -205,7 +213,8 @@ class RoundEndModel:
             ValueError: The round or recording selection is invalid.
 
         Notes:
-            Awpy skips an event if its tick or the preceding tick has no player snapshot.
+            Events need a score at their baseline tick. Ordinary combat and plants also need
+            a prediction on the event tick. Round-deciding events use the known winner.
         """
         return _wpa.events(self, recording_for(demo, part), round_num)
 
@@ -228,8 +237,8 @@ class RoundEndModel:
 
         Returns:
             One row per identified player who receives a share, highest total first.
-            The columns are ``steamid``, ``wpa``, ``damage_wpa``, ``kill_wpa``,
-            ``trade_wpa``, ``flash_wpa``, and ``plant_wpa``. The five signed
+            The columns are ``steamid``, ``wpa``, ``damage_wpa``,
+            ``trade_wpa``, ``flash_wpa``, ``bomb_wpa``, and ``clock_wpa``. The five signed
             components sum to ``wpa`` in percentage points. Team shares appear only
             in :meth:`wpa_events`.
 

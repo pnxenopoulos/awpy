@@ -180,7 +180,7 @@ match's round count and players who join or leave mid-match are approximate.
 - **Multi-kill rounds** (`multikill_2k` … `multikill_5k`) — rounds with exactly
   2 / 3 / 4 / 5-or-more kills.
 
-The win probability model calculates player Win Probability Added (WPA). See {ref}`WPA components and units <player-wpa>`.
+Awpy uses changes in team win probability to calculate player Win Probability Added (WPA). See {ref}`WPA components and units <player-wpa>`.
 
 #### Clutches
 
