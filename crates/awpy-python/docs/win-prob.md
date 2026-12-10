@@ -74,15 +74,15 @@ print(events.select("tick", "steamid", "category", "role", "related_tick", "wpa"
 ```
 
 Omit `round_num` for all completed rounds. Use `steamid` to join player totals to the scoreboard.
-Each player's five components sum to `wpa` before rounding. A match total can exceed 100 percentage points.
+Each player's four components sum to `wpa` before rounding. The player totals across both teams sum to zero.
+An individual player's match total can exceed 100 percentage points.
 
 | Component | Player shares |
 | --- | --- |
-| `damage_wpa` | Gains and losses from nonlethal damage. |
-| `kill_wpa` | The killer's remaining credit and the victim's loss on an ordinary kill. |
+| `damage_wpa` | Damage dealt and taken, including the killer's remaining credit and the victim's loss on an ordinary kill. |
 | `trade_wpa` | The revenge killer's remaining credit, the traded teammate's recovery, and the revenge victim's loss. |
 | `flash_wpa` | The assister's share of a kill, including a revenge kill. |
-| `plant_wpa` | The planter's share and the share of each teammate who helped. |
+| `bomb_wpa` | Plant credit for the planter and helpers, with the opposite change split across CTs. On a completed defuse, each team splits its change equally. |
 
 ### Damage, kills, and trades
 
@@ -97,12 +97,15 @@ Each victim loses the full value of that pair's share. A lethal hit counts once,
 
 For example, an entry player loses 12 points. A teammate trades the death for a gain of 10 points.
 A flash assister receives 2.5. The entry player recovers 3.75, and the revenge killer receives 3.75.
-The revenge victim loses 10. Awpy matches each revenge kill to one death within 5.25 seconds.
+The revenge victim loses 10. The trade component sums to −2.5 and the flash component to +2.5, so the event balances.
+Awpy matches each revenge kill to one death within 5.25 seconds.
 See the {ref}`kill assist table <kill-assists>` for the recorded and inferred assists.
 
 ### Bomb plants
 
-At plant completion, Awpy assigns the signed change in T win probability. The CT team receives the opposite amount.
+At plant completion, Awpy assigns the signed change in T win probability.
+Every identified CT on the roster at that tick shares the opposite change equally, including dead CTs.
+For example, if the plant costs the CTs 10 percentage points, each of five CTs receives −2 `bomb_wpa`.
 The planter receives the full T share if no teammate qualifies. Otherwise, the planter receives half.
 Teammates divide the other half in proportion to their weights.
 
@@ -116,6 +119,14 @@ Teammates divide the other half in proportion to their weights.
   Awpy checks for a visible area center within 64 units and 32 vertical units. A missing navigation mesh prevents support credit.
   A missing collision mesh prevents cover credit and connections from positions outside the navigation mesh.
 
+### Bomb defuses
+
+A completed defuse settles the round at 100% CT win probability. The CTs split the gain
+from the preceding tick equally, and the Ts split the matching loss equally. Both rosters include dead players.
+If CT win probability was 90% and each side has five players, every CT gets +2 `bomb_wpa` and every T gets −2.
+The defuser receives the same share as each CT teammate. A defuse attempt earns credit only on completion.
+If combat occurs on the completion tick, the full remaining swing goes to the defuse once. Attribution ends on that tick.
+
 ### Check the event report
 
 `event` identifies what happened. `category` identifies the WPA component, and `role` identifies the recipient's part in the event.
@@ -123,9 +134,10 @@ For trade recovery, `related_tick` identifies the earlier death. For plant suppo
 
 A null `steamid` identifies a team share. Include team shares to account for the full change on each tick.
 If combat and a plant occur on the same tick, both teams receive a `plant_combat` entry.
-If the planter is unknown, the T team receives the plant share.
+For a plant with an unknown planter or no identified CTs, both shares go to the teams.
+For a defuse, both shares go to the teams if either roster has no identified players.
 If the side that gains has no eligible attacker, both teams receive a `combat` entry.
 The `combat` and `plant_combat` entries have a null `category`.
 
-Use `model.wpa(demo, method="legacy")` for the original attack-only totals. The report has the same five components.
-The revenge killer receives the full trade credit. Flash and plant WPA are zero.
+Use `model.wpa(demo, method="legacy")` for the original attack-only totals. The report has the same four components.
+The revenge killer receives the full trade credit. Flash and bomb WPA are zero.

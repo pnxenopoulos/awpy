@@ -34,7 +34,7 @@ _SCHEMA = {
     "wpa": pl.Float64,
     "category": pl.String,
 }
-CATEGORIES = ("damage", "kill", "trade", "flash", "plant")
+CATEGORIES = ("damage", "trade", "flash", "bomb")
 _SITE_RADIUS = 1200.0  # Hammer units along the navigation mesh
 _SNAP_RADIUS = 64.0  # Maximum gap between an off-mesh position and a nearby area
 _SUPPORT_SECONDS = 5.25
@@ -235,72 +235,101 @@ def _site_contacts(demo: Demo) -> pl.DataFrame:
     return pl.concat(frames)
 
 
-def _supports(
-    demo: Demo, plants: dict, mixed_plants: set[int], swings: dict[int, float]
-) -> dict[int, dict[int, Support]]:
-    """Find helpers for each completed plant that has a known planter and a separate WPA change."""
-    support_ticks = [
-        t
-        for t, p in plants.items()
-        if swings.get(t)
-        and t not in mixed_plants
-        and p["steamid"]
-        and all(p[k] is not None for k in ("x", "y", "z"))
-    ]
-    if not support_ticks:
-        return {}
-    contacts = _site_contacts(demo)
-    sample_ticks = {
+def _bomb_recipients(
+    demo: Demo, bombs: dict, mixed_plants: set[int], swings: dict[int, float]
+) -> tuple[dict[tuple[int, str], list[int]], dict[int, dict[int, Support]]]:
+    """Find the team rosters at bomb events and the T players who supported each plant."""
+    ticks = {
+        tick
+        for tick in (bombs.keys() & swings.keys()) - mixed_plants
+        if bombs[tick]["event"] == "defuse" or bombs[tick]["steamid"]
+    }
+    if not ticks:
+        return {}, {}
+    cover_ticks = {
         t: [
             s
             for seconds in range(4)
-            if (s := t - 1 - demo.seconds_to_tick(seconds)) >= plants[t]["freeze_end_tick"]
+            if (s := t - 1 - demo.seconds_to_tick(seconds)) >= bombs[t]["freeze_end_tick"]
         ]
-        for t in support_ticks
+        for t in ticks
+        if bombs[t]["event"] == "finish_plant"
+        and swings[t]
+        and all(bombs[t][k] is not None for k in ("x", "y", "z"))
     }
-    players = (
-        demo.snapshots(ticks=sorted({s for samples in sample_ticks.values() for s in samples}))
-        .filter(pl.col("health") > 0, pl.col("steamid") > 0)
-        .select(
-            "tick",
-            "steamid",
-            "side",
-            "x",
-            "y",
-            "z",
-            "pitch",
-            "yaw",
-            "is_crouched",
-            "is_blinded",
-            "active_weapon",
-        )
-        .drop_nulls()
+    snapshots = demo.snapshots(ticks=sorted(ticks.union(*cover_ticks.values()))).filter(
+        pl.col("steamid") > 0
     )
-    site = _Site(demo.header["map_name"])
-    return {
-        t: _plant_support(
-            plants[t],
-            contacts,
-            players.filter(pl.col("tick").is_in(sample_ticks[t])),
-            site,
-            demo.seconds_to_tick(_SUPPORT_SECONDS),
+    rosters = (
+        snapshots.filter(pl.col("tick").is_in(sorted(ticks)), pl.col("side").is_in(SIDES))
+        .group_by("tick", "side")
+        .agg(pl.col("steamid").unique().sort())
+    )
+    helpers = {}
+    if cover_ticks:
+        contacts = _site_contacts(demo)
+        players = (
+            snapshots.filter(pl.col("health") > 0)
+            .select(
+                "tick",
+                "steamid",
+                "side",
+                "x",
+                "y",
+                "z",
+                "pitch",
+                "yaw",
+                "is_crouched",
+                "is_blinded",
+                "active_weapon",
+            )
+            .drop_nulls()
         )
-        for t in support_ticks
-    }
+        site = _Site(demo.header["map_name"])
+        helpers = {
+            t: _plant_support(
+                bombs[t],
+                contacts,
+                players.filter(pl.col("tick").is_in(samples)),
+                site,
+                demo.seconds_to_tick(_SUPPORT_SECONDS),
+            )
+            for t, samples in cover_ticks.items()
+        }
+    return {(t, side): ids for t, side, ids in rosters.iter_rows()}, helpers
 
 
-def _plant_rows(
-    plant: dict, swing: float, mixed: bool, support: dict[int, Support]
+def _bomb_rows(
+    bomb: dict,
+    swing: float,
+    mixed: bool,
+    rosters: dict[tuple[int, str], list[int]],
+    support: dict[int, Support],
 ) -> Iterator[tuple]:
-    """Assign the T share to the planter and helpers. Keep team shares for unresolved events."""
-    prefix = (plant["round_num"], plant["tick"], "plant_combat" if mixed else "plant", None, None)
-    category = None if mixed else "plant"
-    yield (*prefix, CT, None, "team", None, None, swing, category)
-    if mixed or not plant["steamid"]:
+    """Attribute the bomb swing once, with equal shares on both rosters for a defuse."""
+    tick = bomb["tick"]
+    defuse = bomb["event"] == "defuse"
+    event = "defuse" if defuse else "plant"
+    prefix = (bomb["round_num"], tick, "plant_combat" if mixed else event, None, None)
+    cts, ts = rosters.get((tick, CT), []), rosters.get((tick, T), [])
+    has_t_recipients = bool(ts) if defuse else bool(bomb["steamid"])
+    if mixed or not cts or not has_t_recipients:
+        category = None if mixed else "bomb"
+        yield (*prefix, CT, None, "team", None, None, swing, category)
         yield (*prefix, T, None, "team", None, None, -swing, category)
         return
+    if defuse:
+        for player in cts:
+            role = "defuser" if player == bomb["steamid"] else "defuse_teammate"
+            yield (*prefix, CT, player, role, None, None, swing / len(cts), "bomb")
+        for player in ts:
+            yield (*prefix, T, player, "defuse_opponent", None, None, -swing / len(ts), "bomb")
+        return
+
+    for player in cts:
+        yield (*prefix, CT, player, "plant_defender", None, None, swing / len(cts), "bomb")
     pool = -swing * _PLANT_SUPPORT_SHARE if support else 0.0
-    yield (*prefix, T, plant["steamid"], "planter", None, None, -swing - pool, "plant")
+    yield (*prefix, T, bomb["steamid"], "planter", None, None, -swing - pool, "bomb")
     weight = sum(s.weight for s in support.values())
     for player, s in sorted(support.items()):
         yield (
@@ -311,7 +340,7 @@ def _plant_rows(
             s.evidence,
             s.tick,
             pool * s.weight / weight,
-            "plant",
+            "bomb",
         )
 
 
@@ -332,7 +361,7 @@ def _combat_rows(
         side, role = a["attacker_side"], a["event"]
         death, entry = a["traded_death_tick"], a["traded_steamid"]
         trade = death is not None and a["freeze_end_tick"] <= death < tick
-        category = "trade" if trade else role
+        category = "trade" if trade else "damage"
         prefix = (num, tick, role, attacker, victim)
         share = abs(swing) / pairs if side == gaining else 0.0
         remainder = share
@@ -394,6 +423,32 @@ def events(
     windows = round_windows(demo, round_num)
     datasets = ("damages", "kills") if legacy else ("damages", "kills", "blinds", "bomb")
     demo.load(*datasets)
+    bombs = {}
+    mixed_plants = set()
+    defuse_ticks = set()
+    if not legacy:
+        defuses = _live(demo.bomb.filter(pl.col("event") == "defuse"), windows).unique(
+            "round_num", keep="first", maintain_order=True
+        )
+        # A completed defuse ends attribution even if the recorded round_end arrives later.
+        if not defuses.is_empty():
+            end_ticks = dict(defuses.select("round_num", "tick").iter_rows())
+            defuse_ticks = set(end_ticks.values())
+            windows = windows.with_columns(
+                end_tick=pl.col("round_num").replace_strict(
+                    end_ticks, default=pl.col("end_tick"), return_dtype=pl.Int32
+                )
+            )
+        plants = _live(demo.bomb.filter(pl.col("event") == "finish_plant"), windows).unique(
+            "round_num", keep="first", maintain_order=True
+        )
+        # Even unresolved or friendly combat can change the full-tick plant prediction.
+        mixed_plants = (set(plants["tick"]) - defuse_ticks) & (
+            set(demo.kills["tick"]) | set(demo.damages["tick"])
+        )
+        for event in pl.concat([plants, defuses]).iter_rows(named=True):
+            bombs[event["tick"]] = event
+
     enemy = ENEMY_ATTACK & (pl.col("attacker_steamid") > 0) & (pl.col("victim_steamid") > 0)
     enemy &= pl.col("attacker_steamid") != pl.col("victim_steamid")
     pair = [*_KEY, "attacker_side", "victim_side"]
@@ -416,17 +471,8 @@ def events(
     for attack in attacks.iter_rows(named=True):
         by_tick[attack["tick"]].append(attack)
 
-    plants = {}
-    mixed_plants = set()
     flashers: dict[tuple, list[int]] = defaultdict(list)
     if not legacy:
-        finishes = _live(demo.bomb.filter(pl.col("event") == "finish_plant"), windows)
-        for plant in finishes.unique("round_num", keep="first", maintain_order=True).iter_rows(
-            named=True
-        ):
-            plants[plant["tick"]] = plant
-        # Even unresolved or friendly combat can change the full-tick prediction.
-        mixed_plants = plants.keys() & (set(demo.kills["tick"]) | set(demo.damages["tick"]))
         for tick, attacker, victim, assister in (
             demo.kill_assists.filter(pl.col("flash"), pl.col("steamid") > 0)
             .select(*_KEY, "steamid")
@@ -436,23 +482,25 @@ def events(
         ):
             flashers[tick, attacker, victim].append(assister)
 
-    ticks = sorted(by_tick.keys() | plants.keys())
-    scores = model._predict(demo, sorted(set(ticks) | {t - 1 for t in ticks}), allow_missing=True)
+    ticks = sorted(by_tick.keys() | bombs.keys())
+    live_ticks = (set(ticks) - defuse_ticks) | {t - 1 for t in ticks}
+    scores = model._predict(demo, sorted(live_ticks), allow_missing=True)
     probabilities = dict(scores.select("tick", "ct_win_probability").iter_rows())
+    probabilities.update(dict.fromkeys(defuse_ticks, 1.0))
     swings = {
         t: (probabilities[t] - probabilities[t - 1]) * 100
         for t in ticks
         if t in probabilities and t - 1 in probabilities
     }
-    helpers = _supports(demo, plants, mixed_plants, swings)
+    rosters, helpers = _bomb_recipients(demo, bombs, mixed_plants, swings)
 
     rows = []
     losses = {}
     for tick, swing in swings.items():
-        combat = by_tick.get(tick, [])
-        plant = plants.get(tick)
-        if plant is not None:
-            rows.extend(_plant_rows(plant, swing, tick in mixed_plants, helpers.get(tick, {})))
-            continue
-        rows.extend(_combat_rows(tick, swing, combat, flashers, losses, legacy))
+        if tick in bombs:
+            rows.extend(
+                _bomb_rows(bombs[tick], swing, tick in mixed_plants, rosters, helpers.get(tick, {}))
+            )
+        else:
+            rows.extend(_combat_rows(tick, swing, by_tick[tick], flashers, losses, legacy))
     return pl.DataFrame(rows, schema=_SCHEMA, orient="row")

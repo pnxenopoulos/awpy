@@ -94,7 +94,7 @@ fig.savefig("round-win.png")
 ```
 
 Use `model.wpa_events()` with the same demo and round to see each player's or team's share.
-The [win probability guide](https://awpy.readthedocs.io/en/latest/win-prob.html) explains the five WPA components.
+The [win probability guide](https://awpy.readthedocs.io/en/latest/win-prob.html) explains the four WPA components.
 
 ## Use the Awpy command line
 
