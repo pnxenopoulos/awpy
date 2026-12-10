@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.6.0
 
 - Player WPA combines ordinary kills and nonlethal hits in `damage_wpa`, including the victim's loss.
   Use `damage_wpa` wherever you previously summed `damage_wpa` and `kill_wpa`. Event rows still identify kills.
