@@ -113,7 +113,7 @@ Calculate map control from a nav mesh and player positions.
 
 Install `awpy[win-prob]` to predict round outcomes and calculate Win Probability Added (WPA).
 Use `RoundEndModel.wpa()` for player totals. Use `RoundEndModel.wpa_events()` for individual shares.
-See {ref}`WPA examples and calculation rules <player-wpa>`.
+See {ref}`team win probability and model inputs <round-probability>` and {ref}`player WPA rules <player-wpa>`.
 
 ```{eval-rst}
 .. automodule:: awpy.win_prob

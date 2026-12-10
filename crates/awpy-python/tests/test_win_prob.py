@@ -111,6 +111,7 @@ def test_wpa_needs_both_snapshots_in_the_same_live_round(tick: int) -> None:
         "trade_wpa": pl.Float64,
         "flash_wpa": pl.Float64,
         "bomb_wpa": pl.Float64,
+        "clock_wpa": pl.Float64,
     }
 
 
@@ -355,6 +356,135 @@ def test_defuse_needs_a_live_preceding_score_and_credits_only_remaining_probabil
     model = jump_model(pl.lit(1.0))
     assert model.wpa_events(demo)["wpa"].to_list() == expected
     assert model.wpa(demo, method="legacy").is_empty()
+
+
+@pytest.mark.parametrize(
+    ("winner", "loser", "reason", "gain"),
+    [
+        (CT, T, "ct_win", 75),
+        (T, CT, "terrorists_win", 25),
+    ],
+)
+def test_winning_kill_gets_remaining_probability_once(winner, loser, reason, gain, monkeypatch):
+    demo = round_demo(
+        kills=[(20, 1, 2, winner, loser)], damages=[(20, 3, 4, winner, loser)], reason_name=reason
+    )
+    monkeypatch.setattr(demo, "bomb", demo.bomb.clear())
+    model = jump_model(pl.when(pl.col("tick") == 19).then(0.25).otherwise(0.5))
+    monkeypatch.setattr(
+        demo,
+        "kill_assists",
+        pl.DataFrame([(20, 1, 2, 5, True)], schema=demo.kill_assists.schema, orient="row"),
+    )
+    events = model.wpa_events(demo)
+    assert events.select("tick", "steamid", "role", "wpa").rows() == [
+        (20, 2, "victim", -gain),
+        (20, 5, "flash_assist", gain / 4),
+        (20, 1, "kill", gain * 0.75),
+    ]
+    assert model.wpa(demo)["wpa"].sum() == 0
+    assert model.wpa(demo, method="legacy").filter(pl.col("steamid") == 1)["wpa"].item() != gain
+
+
+@pytest.mark.parametrize(("wiped", "expected_gain"), [(True, 50), (False, 25)])
+def test_delayed_elimination_requires_a_losing_team_wipe(wiped, expected_gain, monkeypatch):
+    demo = round_demo(kills=[(17, 1, 2, CT, T)], reason_name="ct_win")
+    monkeypatch.setattr(demo, "bomb", demo.bomb.clear())
+    snapshots = demo.snapshots
+    monkeypatch.setattr(
+        demo,
+        "snapshots",
+        lambda *, ticks: snapshots(ticks=ticks).with_columns(
+            health=pl.when((pl.col("side") == T) & (pl.col("tick") >= 17) & pl.lit(wiped))
+            .then(0)
+            .otherwise(pl.col("health"))
+        ),
+    )
+    model = jump_model(pl.when(pl.col("tick") >= 17).then(0.75).otherwise(0.5))
+    assert model.wpa_events(demo).filter(pl.col("role") == "kill")["wpa"].item() == expected_gain
+
+
+@pytest.mark.parametrize(
+    ("reason", "event", "category", "sample", "ct_change"),
+    [
+        ("target_bombed", "explosion", "bomb", 19, -25),
+        ("target_saved", "clock_expiry", "clock", 20, 40),
+    ],
+)
+def test_surviving_players_split_the_objective_on_both_sides(
+    reason, event, category, sample, ct_change, monkeypatch
+):
+    demo = round_demo(kills=[(16, 6, 8, CT, T), (20, 1, 2, CT, T)], reason_name=reason)
+    monkeypatch.setattr(demo, "bomb", demo.bomb.clear())
+    snapshots = demo.snapshots
+
+    def roster(*, ticks):
+        rows = snapshots(ticks=ticks).with_columns(
+            steamid=pl.when(pl.col("health") == 0)
+            .then(8)
+            .otherwise(pl.col("steamid"))
+            .cast(pl.UInt64)
+        )
+        ct = rows.filter(pl.col("side") == CT)
+        # Only player 3 survives at the sampling tick in addition to player 1.
+        extra = ct.with_columns(
+            steamid=pl.lit(3, pl.UInt64),
+            health=pl.when(pl.col("tick") == sample).then(20).otherwise(0),
+        )
+        dead = ct.with_columns(steamid=pl.lit(6, pl.UInt64), health=0)
+        spectator = extra.with_columns(steamid=pl.lit(10, pl.UInt64), side=pl.lit("spectator"))
+        return pl.concat([rows, extra, extra, dead, spectator])
+
+    monkeypatch.setattr(demo, "snapshots", roster)
+    model = jump_model(
+        pl.when(pl.col("tick") == 16).then(0.6).when(pl.col("tick") == 19).then(0.25).otherwise(0.5)
+    )
+    end = model.wpa_events(demo).filter(pl.col("tick") == 20)
+    assert end.select("event", "category", "steamid", "wpa").rows() == [
+        (event, category, 1, ct_change / 2),
+        (event, category, 3, ct_change / 2),
+        (event, category, 2, -ct_change),
+    ]
+    assert end["related_tick"].to_list() == ([16] * 3 if event == "clock_expiry" else [None] * 3)
+    report = model.wpa(demo)
+    assert report["wpa"].sum() == pytest.approx(0)
+    assert report.filter(pl.col("steamid") == 2)[category + "_wpa"].item() == -ct_change
+
+
+def test_expiry_without_a_scored_event_uses_freeze_end_in_its_own_round(monkeypatch):
+    demo = round_demo(kills=[(11, 1, 2, CT, T), (13, 1, 2, CT, T)], reason_name="target_saved")
+    monkeypatch.setattr(demo, "bomb", demo.bomb.clear())
+    # The second round's first attack has no snapshot at tick 13.
+    first = demo.rounds.with_columns(end_tick=12, reason_name=pl.lit(None, pl.String))
+    second = demo.rounds.with_columns(round_num=2, freeze_end_tick=12)
+    monkeypatch.setattr(demo, "rounds", pl.concat([first, second]))
+    model = jump_model(pl.when(pl.col("tick") == 12).then(0.75).otherwise(0.5))
+    for selection in (None, 2):
+        end = model.wpa_events(demo, round_num=selection).filter(pl.col("event") == "clock_expiry")
+        assert end.select("side", "related_tick", "wpa").rows() == [(CT, 12, 25), (T, 12, -25)]
+
+
+def test_explosion_after_all_ts_die_keeps_the_balanced_team_entries(monkeypatch):
+    demo = round_demo(kills=[(17, 1, 2, CT, T)], reason_name="target_bombed")
+    snapshots = demo.snapshots
+    monkeypatch.setattr(
+        demo,
+        "snapshots",
+        lambda *, ticks: snapshots(ticks=ticks).with_columns(
+            health=pl.when((pl.col("tick") >= 17) & (pl.col("side") == T))
+            .then(0)
+            .otherwise(pl.col("health"))
+        ),
+    )
+    model = jump_model(pl.when(pl.col("tick") >= 17).then(0.75).otherwise(0.5))
+    events = model.wpa_events(demo)
+    assert events.filter(pl.col("role") == "kill")["wpa"].item() == 25
+    explosion = events.filter(pl.col("event") == "explosion")
+    assert explosion.select("steamid", "side", "role", "wpa").rows() == [
+        (None, CT, "team", -75),
+        (None, T, "team", 75),
+    ]
+    assert model.wpa(demo)["wpa"].sum() == 0
 
 
 def test_plant_support_uses_walkable_routes_and_short_clear_mesh_connections(

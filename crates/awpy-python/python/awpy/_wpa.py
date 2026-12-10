@@ -34,7 +34,7 @@ _SCHEMA = {
     "wpa": pl.Float64,
     "category": pl.String,
 }
-CATEGORIES = ("damage", "trade", "flash", "bomb")
+CATEGORIES = ("damage", "trade", "flash", "bomb", "clock")
 _SITE_RADIUS = 1200.0  # Hammer units along the navigation mesh
 _SNAP_RADIUS = 64.0  # Maximum gap between an off-mesh position and a nearby area
 _SUPPORT_SECONDS = 5.25
@@ -416,24 +416,140 @@ def _combat_rows(
     return rows
 
 
+class _Decision(NamedTuple):
+    """The observed outcome used in place of a prediction on a deciding tick."""
+
+    round_num: int
+    freeze_end_tick: int
+    event: str
+    winner: str
+    attacker: int | None = None
+    victim: int | None = None
+
+
+def _decisions(demo: Demo, windows: pl.DataFrame, defuses: pl.DataFrame) -> dict[int, _Decision]:
+    """Find the event that settled each round. Ignore deaths after a completed defuse."""
+    rounds = windows.join(
+        demo.rounds.select("round_num", "reason_name"), on="round_num", maintain_order="left"
+    ).filter(pl.col("freeze_end_tick") < pl.col("end_tick"))
+    rounds = rounds.filter(~pl.col("round_num").is_in(defuses["round_num"].to_list()))
+    decisions = {
+        tick: _Decision(num, start, "defuse", CT)
+        for tick, num, start in defuses.select("tick", "round_num", "freeze_end_tick").iter_rows()
+    }
+    objectives = {"target_bombed": ("explosion", T), "target_saved": ("clock_expiry", CT)}
+    for num, start, end, reason in rounds.iter_rows():
+        if reason in objectives:
+            decisions[end] = _Decision(num, start, *objectives[reason])
+
+    # The last losing-side death can also be a suicide or team kill. Check its attacker
+    # only after selecting the death, so an earlier enemy kill cannot inherit the win.
+    last_deaths = (
+        _live(demo.kills, rounds)
+        .filter(
+            ((pl.col("reason_name") == "ct_win") & (pl.col("victim_side") == T))
+            | ((pl.col("reason_name") == "terrorists_win") & (pl.col("victim_side") == CT))
+        )
+        .unique("round_num", keep="last", maintain_order=True)
+        .filter(
+            ENEMY_ATTACK,
+            pl.col("attacker_steamid") > 0,
+            pl.col("victim_steamid") > 0,
+            pl.col("attacker_steamid") != pl.col("victim_steamid"),
+        )
+    )
+    delayed = last_deaths.filter(pl.col("tick") < pl.col("end_tick"))
+    wiped = set()
+    if not delayed.is_empty():
+        # For a delayed round_end, require the losing side to be present and already dead
+        # on the kill tick. A later disconnect can otherwise look like a deciding kill.
+        wiped = set(
+            demo.snapshots(ticks=delayed["tick"].to_list())
+            .group_by("tick", "side")
+            .agg((pl.col("health") <= 0).fill_null(False).all().alias("wiped"))
+            .filter("wiped")
+            .select("tick", "side")
+            .iter_rows()
+        )
+    for kill in last_deaths.iter_rows(named=True):
+        tick = kill["tick"]
+        if tick == kill["end_tick"] or (tick, kill["victim_side"]) in wiped:
+            decisions[tick] = _Decision(
+                kill["round_num"],
+                kill["freeze_end_tick"],
+                "kill",
+                kill["attacker_side"],
+                kill["attacker_steamid"],
+                kill["victim_steamid"],
+            )
+    return decisions
+
+
+def _survivor_rows(
+    demo: Demo,
+    decisions: dict[int, _Decision],
+    swings: dict[int, float],
+    clock_starts: dict[int, int],
+) -> dict[int, list[tuple]]:
+    """Split explosion and clock swings among surviving players on each side."""
+    sample_ticks = {
+        tick: tick - 1 if end.event == "explosion" else tick
+        for tick, end in decisions.items()
+        if tick in swings and end.event in ("explosion", "clock_expiry")
+    }
+    if not sample_ticks:
+        return {}
+    rosters = (
+        demo.snapshots(ticks=sorted(set(sample_ticks.values())))
+        .filter(pl.col("side").is_in(SIDES), pl.col("health") > 0, pl.col("steamid") > 0)
+        .group_by("tick", "side")
+        .agg(pl.col("steamid").unique().sort())
+    )
+    living = {(tick, side): ids for tick, side, ids in rosters.iter_rows()}
+    rows = {}
+    for tick, sample in sample_ticks.items():
+        end = decisions[tick]
+        category = "bomb" if end.event == "explosion" else "clock"
+        prefix = (end.round_num, tick, end.event, None, None)
+        identified = (sample, CT) in living and (sample, T) in living
+        shares = []
+        for side, swing in ((CT, swings[tick]), (T, -swings[tick])):
+            players = living[sample, side] if identified else [None]
+            role = "survivor" if identified else "team"
+            for player in players:
+                shares.append(
+                    (
+                        *prefix,
+                        side,
+                        player,
+                        role,
+                        None,
+                        clock_starts.get(tick),
+                        swing / len(players),
+                        category,
+                    )
+                )
+        rows[tick] = shares
+    return rows
+
+
 def events(
     model: RoundEndModel, demo: Demo, round_num: int | None, *, legacy: bool = False
 ) -> pl.DataFrame:
-    """Compare each event tick with the preceding tick. Return one row per WPA share."""
+    """Score each event and return one row per player or team share."""
     windows = round_windows(demo, round_num)
     datasets = ("damages", "kills") if legacy else ("damages", "kills", "blinds", "bomb")
     demo.load(*datasets)
     bombs = {}
     mixed_plants = set()
-    defuse_ticks = set()
+    decisions = {}
     if not legacy:
         defuses = _live(demo.bomb.filter(pl.col("event") == "defuse"), windows).unique(
             "round_num", keep="first", maintain_order=True
         )
-        # A completed defuse ends attribution even if the recorded round_end arrives later.
-        if not defuses.is_empty():
-            end_ticks = dict(defuses.select("round_num", "tick").iter_rows())
-            defuse_ticks = set(end_ticks.values())
+        decisions = _decisions(demo, windows, defuses)
+        if decisions:
+            end_ticks = {end.round_num: tick for tick, end in decisions.items()}
             windows = windows.with_columns(
                 end_tick=pl.col("round_num").replace_strict(
                     end_ticks, default=pl.col("end_tick"), return_dtype=pl.Int32
@@ -442,10 +558,10 @@ def events(
         plants = _live(demo.bomb.filter(pl.col("event") == "finish_plant"), windows).unique(
             "round_num", keep="first", maintain_order=True
         )
+        # A deciding event takes precedence over other activity on its tick.
+        plants = plants.filter(~pl.col("tick").is_in(list(decisions)))
         # Even unresolved or friendly combat can change the full-tick plant prediction.
-        mixed_plants = (set(plants["tick"]) - defuse_ticks) & (
-            set(demo.kills["tick"]) | set(demo.damages["tick"])
-        )
+        mixed_plants = set(plants["tick"]) & (set(demo.kills["tick"]) | set(demo.damages["tick"]))
         for event in pl.concat([plants, defuses]).iter_rows(named=True):
             bombs[event["tick"]] = event
 
@@ -482,25 +598,49 @@ def events(
         ):
             flashers[tick, attacker, victim].append(assister)
 
-    ticks = sorted(by_tick.keys() | bombs.keys())
-    live_ticks = (set(ticks) - defuse_ticks) | {t - 1 for t in ticks}
-    scores = model._predict(demo, sorted(live_ticks), allow_missing=True)
-    probabilities = dict(scores.select("tick", "ct_win_probability").iter_rows())
-    probabilities.update(dict.fromkeys(defuse_ticks, 1.0))
-    swings = {
-        t: (probabilities[t] - probabilities[t - 1]) * 100
-        for t in ticks
-        if t in probabilities and t - 1 in probabilities
+    ticks = sorted(by_tick.keys() | bombs.keys() | decisions.keys())
+    clock_freeze = {
+        tick: end.freeze_end_tick for tick, end in decisions.items() if end.event == "clock_expiry"
     }
+    live_ticks = (set(ticks) - decisions.keys()) | {t - 1 for t in ticks if t not in clock_freeze}
+    scores = model._predict(
+        demo, sorted(live_ticks.union(clock_freeze.values())), allow_missing=True
+    )
+    probabilities = dict(scores.select("tick", "ct_win_probability").iter_rows())
+    probabilities.update({tick: float(end.winner == CT) for tick, end in decisions.items()})
+    swings = {}
+    clock_starts = {}
+    last_scored = -1
+    for tick in ticks:
+        before = tick - 1
+        if tick in clock_freeze:
+            before = max(last_scored, clock_freeze[tick])
+            clock_starts[tick] = before
+        if tick in probabilities and before in probabilities:
+            swings[tick] = (probabilities[tick] - probabilities[before]) * 100
+            last_scored = tick
+    survivor_rows = _survivor_rows(demo, decisions, swings, clock_starts)
     rosters, helpers = _bomb_recipients(demo, bombs, mixed_plants, swings)
 
     rows = []
     losses = {}
     for tick, swing in swings.items():
-        if tick in bombs:
+        if tick in survivor_rows:
+            rows.extend(survivor_rows[tick])
+        elif tick in bombs:
             rows.extend(
                 _bomb_rows(bombs[tick], swing, tick in mixed_plants, rosters, helpers.get(tick, {}))
             )
         else:
-            rows.extend(_combat_rows(tick, swing, by_tick[tick], flashers, losses, legacy))
+            combat = by_tick[tick]
+            if tick in decisions:
+                ending = decisions[tick]
+                combat = [
+                    a
+                    for a in combat
+                    if a["event"] == "kill"
+                    and a["attacker_steamid"] == ending.attacker
+                    and a["victim_steamid"] == ending.victim
+                ]
+            rows.extend(_combat_rows(tick, swing, combat, flashers, losses, legacy))
     return pl.DataFrame(rows, schema=_SCHEMA, orient="row")

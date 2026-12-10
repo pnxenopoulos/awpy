@@ -52,7 +52,13 @@ class RoundDemo:
         **{f"victim_{axis}": pl.lit(None, pl.Float32) for axis in "xyz"},
     )
 
-    def __init__(self, damages: Iterable[tuple] = (), kills: Iterable[tuple] = KILLS) -> None:
+    def __init__(
+        self,
+        damages: Iterable[tuple] = (),
+        kills: Iterable[tuple] = KILLS,
+        reason_name: str | None = None,
+    ) -> None:
+        self.rounds = self.rounds.with_columns(reason_name=pl.lit(reason_name, pl.String))
         position = {f"victim_{axis}": pl.lit(0.0, pl.Float32) for axis in "xyz"}
         self.damages = combat(damages).with_columns(**position)
         self.kills = combat(kills).with_columns(

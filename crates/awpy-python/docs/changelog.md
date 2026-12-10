@@ -11,6 +11,13 @@
   from the last live tick to a certain CT win. Every T shares the matching loss, including dead teammates.
   In `wpa_events()`, plants and defuses both have category `bomb`.
 
+- A round-winning enemy kill receives the change from the preceding tick to a certain win.
+  Flash assists and trade recovery split that swing in the usual way.
+- `bomb_wpa` includes explosions. Surviving Ts split the remaining gain and surviving CTs split the loss.
+  The roster is sampled immediately before the blast.
+- `clock_wpa` measures the gain from the last scored event to a CT win on time. Surviving CTs split
+  the gain and surviving Ts split the loss. If the round has no earlier scored event, scoring starts at freeze end.
+
 ## 3.5.0
 
 - Awpy requires `serde_json` 1.0.157 or later to fix three errors in JSON parsing.
