@@ -99,7 +99,7 @@ def test_late_joiner_shots_only_count_while_engaged(encounter_demo, monkeypatch)
         "shots",
         pl.concat([shots.with_columns(tick=pl.lit(t, pl.Int32)) for t in (14, 16, 18, 20, 22)]),
     )
-    fights, players = encounters.find(encounter_demo, max_gap_seconds=2 / 64)
+    fights, players = encounters.find(encounter_demo, scale="exchange", max_gap_seconds=2 / 64)
     assert fights.height == 1
     assert players.filter(pl.col("steamid") == 3)["shots_fired"].item() == 3
 
@@ -108,7 +108,7 @@ def test_bestia_imperial_dust2_round_one():
     path = Path(__file__).resolve().parents[3] / "bestia-vs-imperial-m2-dust2.dem"
     if not path.is_file():
         pytest.skip("local BESTIA–Imperial Dust 2 recording is unavailable")
-    fights, players = Demo(path).encounters()
+    fights, players = Demo(path).encounters(scale="exchange")
     opening = fights.filter((pl.col("round_num") == 1) & (pl.col("start_tick") <= 9347))
     assert opening.select("start_tick", "end_tick", "n_players", "kills", "end_reason").rows() == [
         (9234, 9347, 3, 1, "death")
@@ -252,11 +252,101 @@ def test_confirmed_shot_is_not_inferred_again(shot):
         ("max_gap_seconds", float("nan")),
         ("aim_tolerance_degrees", 0),
         ("aim_tolerance_degrees", 91),
+        ("scale", "round"),
+        ("skirmish_gap_seconds", -1),
+        ("skirmish_radius", float("nan")),
+        ("skirmish_max_height", -1),
+        ("episode_gap_seconds", float("inf")),
+        ("episode_radius", -1),
+        ("episode_max_height", float("nan")),
     ],
 )
 def test_invalid_search_parameter(encounter_demo, option, value):
     with pytest.raises(ValueError, match=option):
         encounters.find(encounter_demo, **{option: value})
+
+
+@pytest.fixture
+def local_fights(encounter_demo, monkeypatch):
+    """Two re-peeks, one fight involving different players, and two HE tags."""
+    hit = encounter_demo.damages[1]
+    hits = [
+        (12, 1, 2, "ak47", 0.0, 0.0),
+        (16, 1, 2, "hegrenade", 0.0, 0.0),
+        (20, 1, 4, "ak47", 3.0, 4.0),
+        (32, 5, 6, "ak47", 9.0, 12.0),
+        (36, 7, 8, "hegrenade", None, None),
+    ]
+    frame = pl.concat(
+        [
+            hit.with_columns(
+                tick=pl.lit(tick, pl.Int32),
+                attacker_steamid=pl.lit(attacker, pl.UInt64),
+                victim_steamid=pl.lit(target, pl.UInt64),
+                weapon=pl.lit(weapon),
+                victim_x=pl.lit(x, pl.Float64),
+                victim_z=pl.lit(z, pl.Float64),
+            )
+            for tick, attacker, target, weapon, x, z in hits
+        ]
+    )
+    monkeypatch.setattr(encounter_demo, "damages", frame)
+    monkeypatch.setattr(encounter_demo, "kills", encounter_demo.kills.clear())
+    monkeypatch.setattr(encounter_demo, "shots", encounter_demo.shots.clear())
+    return encounter_demo
+
+
+@pytest.mark.parametrize(
+    ("options", "sources"),
+    [
+        ({}, [[1, 2, 3], [4]]),
+        ({"scale": "episode"}, [[1, 2, 3, 4]]),
+        ({"skirmish_gap_seconds": 7 / 64}, [[1, 2], [3], [4]]),
+        ({"skirmish_radius": 4.9}, [[1, 2], [3], [4]]),
+        ({"skirmish_max_height": 3.9}, [[1, 2], [3], [4]]),
+        ({"episode_gap_seconds": 11 / 64, "scale": "episode"}, [[1, 2, 3], [4]]),
+        ({"episode_radius": 9.9, "scale": "episode"}, [[1, 2, 3], [4]]),
+        ({"episode_max_height": 7.9, "scale": "episode"}, [[1, 2, 3], [4]]),
+        (
+            {
+                "scale": "episode",
+                "skirmish_gap_seconds": 8 / 64,
+                "skirmish_radius": 5,
+                "skirmish_max_height": 4,
+                "episode_gap_seconds": 12 / 64,
+                "episode_radius": 10,
+                "episode_max_height": 8,
+            },
+            [[1, 2, 3, 4]],
+        ),
+    ],
+)
+def test_grouping_scales_and_limits(local_fights, options, sources):
+    fights, players = encounters.find(local_fights, max_gap_seconds=0, **options)
+    assert fights["source_encounter_ids"].to_list() == sources
+    assert players["damage_dealt"].sum() == 60
+    exchanges, people = encounters.find(local_fights, scale="exchange", max_gap_seconds=0)
+    assert exchanges["encounter_id"].to_list() == [1, 2, 3, 4, 5]
+    assert people["damage_dealt"].sum() == 75
+
+
+def test_missing_position_preserves_combat_without_a_spatial_link(local_fights, monkeypatch):
+    hits = local_fights.damages.with_columns(
+        pl.when(pl.col("tick") == 20).then(None).otherwise(pl.col("victim_x")).alias("victim_x")
+    )
+    monkeypatch.setattr(local_fights, "damages", hits)
+    fights, _ = encounters.find(local_fights, max_gap_seconds=0)
+    assert fights["source_encounter_ids"].to_list() == [[1, 2], [3], [4]]
+
+
+def test_skirmish_counts_shots_only_during_child_exchanges(local_fights, monkeypatch):
+    shot = pl.DataFrame(
+        {"tick": [12, 14, 20], "steamid": 1, "side": "terrorist", "weapon": "ak47"},
+        schema_overrides={"tick": pl.Int32},
+    )
+    monkeypatch.setattr(local_fights, "shots", shot)
+    _, players = encounters.find(local_fights, max_gap_seconds=0)
+    assert players.filter(steamid=1)["shots_fired"].to_list() == [2]
 
 
 @pytest.mark.parametrize(

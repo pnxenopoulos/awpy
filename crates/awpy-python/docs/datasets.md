@@ -84,7 +84,8 @@ demo.rounds.group_by("winner_side").len()
 ## Find encounters
 
 `demo.encounters()` and `awpy.encounters.find(demo)` return the same two Polars tables.
-Each encounter has an ID. IDs start at 1 for each search.
+Each encounter has an ID. IDs start at 1 for each search. The default scale is
+`"skirmish"`. Use `scale="exchange"` for the previous encounter definition.
 This example selects the participants in encounters with a trade kill.
 
 ```python
@@ -96,6 +97,38 @@ encounters, encounter_players = demo.encounters()
 trades = encounters.filter(pl.col("trades") > 0)
 participants = encounter_players.join(trades, on="encounter_id", how="semi")
 ```
+
+| Scale | How contacts are grouped | Parameters and defaults |
+| --- | --- | --- |
+| `"exchange"` | Track opponents in contact, including trades and return fire. | `max_gap_seconds=1.5`, `aim_tolerance_degrees=None` |
+| `"skirmish"` | Join exchanges when two combat contacts share a player and their targets are close in time and space. | `skirmish_gap_seconds=4.0`, `skirmish_radius=650.0`, `skirmish_max_height=128.0` |
+| `"episode"` | Join nearby skirmishes, including contacts involving entirely different players. | `episode_gap_seconds=8.0`, `episode_radius=800.0`, `episode_max_height=128.0` |
+
+This search builds exchanges with a one-second gap, joins them into skirmishes
+with the default settings, and groups skirmishes into episodes.
+
+```python
+episodes, players = demo.encounters(
+    scale="episode", max_gap_seconds=1.0, episode_gap_seconds=6.0, episode_radius=600.0
+)
+exchanges, _ = demo.encounters(scale="exchange", max_gap_seconds=1.0)
+first_episode = episodes.head(1).explode("source_encounter_ids")
+children = exchanges.join(first_episode, left_on="encounter_id", right_on="source_encounter_ids", how="semi")
+```
+
+Radius is the maximum 3D distance between the two targets at contact time, in
+Hammer units. Height limits the vertical component of that distance. Both limits
+and the time limit are inclusive. Contacts with missing positions can belong to an
+exchange but cannot establish a spatial link. Links are transitive, so a group
+can last longer than the gap or extend beyond the radius. Each round and
+recording part is grouped separately.
+
+Nonlethal utility damage stays in the exchange table. A utility-only exchange
+can attach to one skirmish through a shared player under the skirmish limits.
+The closest contact in time wins, then the shortest distance, then the earliest
+exchange ID. Unattached utility-only exchanges appear only at exchange scale.
+Lethal utility can start a skirmish. Attached exchanges contribute their
+participants, damage and time bounds. Only combat contacts can link two skirmishes.
 
 By default, a contact occurs when one living opponent damages or kills another.
 Melee and utility damage count. Awpy checks contacts from the end of freeze time
@@ -113,7 +146,7 @@ through the tick that decides the round. An encounter can last one tick.
   This includes the pauses before the first shot and after the last shot.
   Contact with a different opponent between these ticks breaks the link.
 
-Set `max_gap_seconds=0` to group only contacts on the same tick.
+Use `scale="exchange", max_gap_seconds=0` to group only contacts on the same tick.
 
 To include missed shots as contacts, set `aim_tolerance_degrees` to a value above 0 and at most 90.
 Awpy checks shots on ticks when the shooter has no confirmed firearm hit.
@@ -124,11 +157,12 @@ Smoke, recoil, and bullet spread can affect the estimate.
 | Encounter column | Meaning |
 | --- | --- |
 | `encounter_id`, `round_num` | Encounter key and match round. |
+| `source_encounter_ids` | At skirmish and episode scales, the IDs of all constituent exchanges, including attached utility. Use the same exchange gap and aim tolerance when looking them up. |
 | `start_tick`, `end_tick` | First and last contact ticks, including a death that ends the encounter. |
 | `n_players`, `kills` | Number of participants and number of enemy kills. |
 | `trades` | Number of trade kills for which the teammate also died in this encounter. Each trade kill also counts in `kills`. |
 | `inferred_shots` | Number of shots the optional aim check adds as contacts. |
-| `end_reason` | `death`, `membership_change` (active fights joined or split), `inactivity` (all contacts expired), or `round_end`. |
+| `end_reason` | `death`, `membership_change` (active fights joined or split), `inactivity` (all contacts expired), or `round_end`. A group inherits the reason from its last exchange, preferring a death when end ticks tie. |
 
 | Participant column | Meaning |
 | --- | --- |

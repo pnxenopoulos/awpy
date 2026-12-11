@@ -6,7 +6,7 @@ The extension reuses these docstrings for its native classes and methods.
 from collections.abc import Iterator, Sequence
 from os import PathLike
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 import polars as pl
 
@@ -291,7 +291,17 @@ class Demo:
         """
 
     def encounters(
-        self, *, max_gap_seconds: float = 1.5, aim_tolerance_degrees: float | None = None
+        self,
+        *,
+        scale: Literal["exchange", "skirmish", "episode"] = "skirmish",
+        max_gap_seconds: float = 1.5,
+        aim_tolerance_degrees: float | None = None,
+        skirmish_gap_seconds: float = 4.0,
+        skirmish_radius: float = 650.0,
+        skirmish_max_height: float = 128.0,
+        episode_gap_seconds: float = 8.0,
+        episode_radius: float = 800.0,
+        episode_max_height: float = 128.0,
     ) -> tuple[pl.DataFrame, pl.DataFrame]:
         """Find encounters between opponents in each live round.
 
@@ -299,15 +309,24 @@ class Demo:
         up to 5.25 seconds apart. Fire from both opponents can link two hits.
 
         Args:
+            scale: Exchanges track opponent contact. Skirmishes join local exchanges
+                sharing a player. Episodes join nearby skirmishes across players.
             max_gap_seconds: Maximum pause between contacts or between shots from
-                each opponent. The default is 1.5 seconds. Zero groups contacts
-                only on the same tick.
+                each opponent when building exchanges. Zero groups same-tick contacts.
             aim_tolerance_degrees: Optional angle for missed shots. If exactly one
                 visible opponent is within this angle, Awpy counts the shot as a contact.
+            skirmish_gap_seconds: Maximum time between contacts linking two exchanges.
+            skirmish_radius: Maximum 3D distance between their targets, in Hammer units.
+            skirmish_max_height: Maximum vertical separation of their targets, in Hammer units.
+            episode_gap_seconds: Maximum time between contacts linking two skirmishes.
+            episode_radius: Maximum 3D distance between their targets, in Hammer units.
+            episode_max_height: Maximum vertical separation of their targets, in Hammer units.
 
         Returns:
             Two tables with the same encounter_id key. The encounter table gives
-            the kill and trade counts. The participant table gives each player's statistics.
+            the kill and trade counts. Skirmishes and episodes also list their
+            source_encounter_ids from the exchange scale. The participant table
+            gives each player's statistics.
         """
 
     def snapshots(

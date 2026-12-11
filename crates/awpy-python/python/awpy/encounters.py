@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, KeysView
 from dataclasses import dataclass, field
 from itertools import pairwise
+from typing import Literal
 
 import polars as pl
 
@@ -49,6 +50,7 @@ _BEFORE = {
 _STATE = {"tick": pl.Int32, "steamid": pl.UInt64, "name": pl.String, "side": pl.String, **_BEFORE}
 _WEAPON = pl.col("weapon").str.strip_prefix("weapon_").str.strip_suffix("_off")
 _IS_GUN = _WEAPON.is_in(WEAPONS)
+_UTILITY = {"hegrenade", "inferno", "incgrenade", "molotov", "flashbang", "smokegrenade", "decoy"}
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,9 @@ class _Contact:
     kill: bool = False
     inferred: bool = False
     trade_for: tuple[int, int] | None = None  # Earlier death tick and victim Steam ID.
+    tick: int = 0
+    position: tuple[float, float, float] | None = None  # Target's location at contact.
+    utility_only: bool = False  # Nonlethal utility cannot link two larger fights.
 
     @property
     def pair(self) -> tuple[int, int]:
@@ -74,6 +79,7 @@ class _Fight:
     deaths: set[int] = field(default_factory=set)
     windows: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
     trades: int = 0
+    source_ids: list[int] = field(default_factory=list)
 
     @property
     def members(self) -> KeysView[int]:
@@ -228,7 +234,7 @@ def _return_fire(
     return extensions
 
 
-def _join_exchanges(fights: list[_Fight], links: list[tuple[_Fight, _Fight]]) -> list[_Fight]:
+def _join_exchanges(fights: list[_Fight], links: Iterable[tuple[_Fight, _Fight]]) -> list[_Fight]:
     """Combine linked exchanges once. Keep the observed participant intervals."""
     parent: dict[_Fight, _Fight] = {}
 
@@ -255,6 +261,7 @@ def _join_exchanges(fights: list[_Fight], links: list[tuple[_Fight, _Fight]]) ->
         merged = _Fight(parts[0].start, last.end, last.reason)
         for part in parts:
             merged.contacts.extend(part.contacts)
+            merged.source_ids.extend(part.source_ids)
             merged.deaths.update(part.deaths)
             merged.trades += part.trades
             for p, spans in part.windows.items():
@@ -269,6 +276,66 @@ def _join_exchanges(fights: list[_Fight], links: list[tuple[_Fight, _Fight]]) ->
             merged.windows[p] = intervals
         result.append(merged)
     return result
+
+
+@dataclass(frozen=True)
+class _Neighborhood:
+    gap_ticks: int
+    radius: float
+    max_height: float
+
+    def distance(self, a: _Contact, b: _Contact) -> float | None:
+        """Return the 3D separation for a pair inside both spatial limits."""
+        first, second = a.position, b.position
+        if first is None or second is None or abs(first[2] - second[2]) > self.max_height:
+            return None
+        distance = math.dist(first, second)
+        return distance if distance <= self.radius else None
+
+
+def _group_nearby(
+    fights: list[_Fight], limits: _Neighborhood, *, shared_player: bool
+) -> list[_Fight]:
+    """Join fights through combat contacts. Attach each utility-only exchange to one neighbor."""
+    combat = {i for i, f in enumerate(fights) if any(not c.utility_only for c in f.contacts)}
+    contacts = sorted(
+        (
+            (c, i)
+            for i, f in enumerate(fights)
+            for c in f.contacts
+            if c.position is not None and (not c.utility_only or i not in combat)
+        ),
+        key=lambda entry: entry[0].tick,
+    )
+    recent: deque[tuple[_Contact, int]] = deque()
+    links: set[tuple[int, int]] = set()
+    nearest: dict[int, tuple[int, float, int]] = {}
+    for contact, i in contacts:
+        while recent and contact.tick - recent[0][0].tick > limits.gap_ticks:
+            recent.popleft()
+        for other, j in recent:
+            if i == j or (contact.utility_only and other.utility_only):
+                continue
+            if (
+                shared_player
+                and contact.attacker not in other.pair
+                and contact.target not in other.pair
+            ):
+                continue
+            distance = limits.distance(contact, other)
+            if distance is None:
+                continue
+            if i in combat and j in combat:
+                links.add((min(i, j), max(i, j)))
+            else:
+                utility, neighbor = (i, j) if j in combat else (j, i)
+                rank = (contact.tick - other.tick, distance, neighbor)
+                if utility not in nearest or rank < nearest[utility]:
+                    nearest[utility] = rank
+        recent.append((contact, i))
+    links.update((i, neighbor) for i, (_, _, neighbor) in nearest.items())
+    included = [f for i, f in enumerate(fights) if i in combat or i in nearest]
+    return _join_exchanges(included, ((fights[i], fights[j]) for i, j in links))
 
 
 def _aimed_enemy(
@@ -314,10 +381,10 @@ def _infer_shots(
         .select("tick", "steamid", "side", "health", "x", "y", "z", "is_crouched")
         .drop_nulls()
     )
-    eyes: dict[int, dict[int, tuple[str, int, tuple[float, float, float]]]] = defaultdict(dict)
+    eyes = defaultdict(dict)
     for tick, player, side, hp, x, y, z, crouch in samples.iter_rows():
         if player:
-            eyes[tick][player] = (side, hp, (x, y, z + (46 if crouch else 64)))
+            eyes[tick][player] = (side, hp, (x, y, z + (46 if crouch else 64)), (x, y, z))
     geometry = VisibilityChecker(demo.header["map_name"])
     threshold = math.cos(math.radians(angle))
     for tick, shooter, side, pitch, yaw in candidates:
@@ -327,12 +394,14 @@ def _infer_shots(
         origin = players[shooter][2]
         enemies = (
             (p, eye)
-            for p, (team, hp, eye) in players.items()
+            for p, (team, hp, eye, _) in players.items()
             if team in SIDES and team != side and hp > 0
         )
         target = _aimed_enemy(origin, pitch, yaw, enemies, threshold, geometry)
         if target is not None:
-            inferred[tick].append(_Contact(shooter, target, inferred=True))
+            inferred[tick].append(
+                _Contact(shooter, target, inferred=True, tick=tick, position=players[target][3])
+            )
     return inferred
 
 
@@ -345,8 +414,14 @@ def _with_rounds(frame: pl.DataFrame, rounds: pl.DataFrame) -> pl.DataFrame:
 
 
 def _recording(
-    demo: Demo, first_id: int, gap: int, angle: float | None
-) -> tuple[pl.DataFrame, pl.DataFrame]:
+    demo: Demo,
+    first_id: int,
+    next_exchange_id: int,
+    gap: int,
+    angle: float | None,
+    skirmish: _Neighborhood | None,
+    episode: _Neighborhood | None,
+) -> tuple[pl.DataFrame, pl.DataFrame, int]:
     rounds = round_windows(demo)
     demo.load("damages", "kills", "shots")
     damages = _with_rounds(demo.damages, rounds)
@@ -371,17 +446,45 @@ def _recording(
     known_shots: set[tuple[int, int]] = set()
     for frame, lethal in ((hits, False), (kills.filter(ENEMY_ATTACK), True)):
         damage = pl.lit(0) if lethal else pl.col("removed")
-        for num, tick, attacker, target, removed, firearm in (
-            frame.select("round_num", "tick", "attacker_steamid", "victim_steamid", damage, _IS_GUN)
-            .drop_nulls()
+        for num, tick, attacker, target, removed, weapon, x, y, z in (
+            frame.select(
+                "round_num",
+                "tick",
+                "attacker_steamid",
+                "victim_steamid",
+                damage.alias("removed"),
+                _WEAPON,
+                "victim_x",
+                "victim_y",
+                "victim_z",
+            )
+            .drop_nulls(
+                subset=[
+                    "round_num",
+                    "tick",
+                    "attacker_steamid",
+                    "victim_steamid",
+                    "removed",
+                    "weapon",
+                ]
+            )
             .iter_rows()
         ):
             if attacker and target and attacker != target:
                 trade_for = trades.get((num, tick, target)) if lethal else None
                 attacks[num][tick].append(
-                    _Contact(attacker, target, removed, kill=lethal, trade_for=trade_for)
+                    _Contact(
+                        attacker,
+                        target,
+                        removed,
+                        kill=lethal,
+                        trade_for=trade_for,
+                        tick=tick,
+                        position=(x, y, z) if None not in (x, y, z) else None,
+                        utility_only=not lethal and weapon in _UTILITY,
+                    )
                 )
-                if angle is not None and firearm:
+                if angle is not None and weapon in WEAPONS:
                     known_shots.add((tick, attacker))
     if angle is not None:
         inferred = _infer_shots(demo, shots.filter(_IS_GUN), known_shots, angle)
@@ -401,8 +504,17 @@ def _recording(
             shot_ticks[player].append(tick)
 
     rows, player_rows = [], []
+    sources: list[list[int]] = []
     for num, _, end in rounds.iter_rows():
-        for fight in _split_round(attacks[num], deaths[num], end, gap, return_fire_ticks):
+        fights = _split_round(attacks[num], deaths[num], end, gap, return_fire_ticks)
+        if skirmish is not None:
+            for fight in fights:
+                fight.source_ids.append(next_exchange_id)
+                next_exchange_id += 1
+            fights = _group_nearby(fights, skirmish, shared_player=True)
+        if episode is not None:
+            fights = _group_nearby(fights, episode, shared_player=False)
+        for fight in fights:
             key = first_id + len(rows)
             dealt, taken, kills_by_player = Counter(), Counter(), Counter()
             for contact in fight.contacts:
@@ -423,6 +535,8 @@ def _recording(
                     fight.reason,
                 )
             )
+            if skirmish is not None:
+                sources.append(sorted(fight.source_ids))
             for player in sorted(fight.members):
                 fired = shot_ticks[player]
                 shots_fired = sum(
@@ -432,6 +546,10 @@ def _recording(
                 stats = shots_fired, dealt[player], taken[player], kills_by_player[player]
                 player_rows.append((key, player, *stats, player in fight.deaths))
     encounters = pl.DataFrame(rows, schema=_ENCOUNTER, orient="row")
+    if skirmish is not None:
+        encounters = encounters.with_columns(
+            pl.Series("source_encounter_ids", sources, dtype=pl.List(pl.UInt32))
+        )
     players = pl.DataFrame(player_rows, schema=_PLAYER, orient="row")
     starts = encounters.select("encounter_id", (pl.col("start_tick") - 1).alias("tick"))
     ticks = starts["tick"].unique().sort().to_list()
@@ -448,28 +566,65 @@ def _recording(
         .drop("tick")
         .sort("encounter_id", "steamid")
     )
-    return encounters, players
+    return encounters, players, next_exchange_id
 
 
 def find(
-    demo: Demo, *, max_gap_seconds: float = 1.5, aim_tolerance_degrees: float | None = None
+    demo: Demo,
+    *,
+    scale: Literal["exchange", "skirmish", "episode"] = "skirmish",
+    max_gap_seconds: float = 1.5,
+    aim_tolerance_degrees: float | None = None,
+    skirmish_gap_seconds: float = 4.0,
+    skirmish_radius: float = 650.0,
+    skirmish_max_height: float = 128.0,
+    episode_gap_seconds: float = 8.0,
+    episode_radius: float = 800.0,
+    episode_max_height: float = 128.0,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Find encounters between opponents. Return one table for encounters and one for participants.
 
-    The options are the same as for ``Demo.encounters()``. The default contact gap is
-    1.5 seconds. Trade kills and fire from both opponents can connect contacts across
-    a longer gap. Join the two tables on ``encounter_id``. Each trade counts as one kill.
+    The options are the same as for ``Demo.encounters()``. Choose exchanges for
+    individual combat, skirmishes for local fights, or episodes for nearby team
+    action. Join the two tables on ``encounter_id``.
     """
-    if not math.isfinite(max_gap_seconds) or max_gap_seconds < 0:
-        raise ValueError("max_gap_seconds must be finite and nonnegative")
+    if scale not in ("exchange", "skirmish", "episode"):
+        raise ValueError("scale must be 'exchange', 'skirmish', or 'episode'")
+    for name, value in (
+        ("max_gap_seconds", max_gap_seconds),
+        ("skirmish_gap_seconds", skirmish_gap_seconds),
+        ("skirmish_radius", skirmish_radius),
+        ("skirmish_max_height", skirmish_max_height),
+        ("episode_gap_seconds", episode_gap_seconds),
+        ("episode_radius", episode_radius),
+        ("episode_max_height", episode_max_height),
+    ):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
     if aim_tolerance_degrees is not None and not (0 < aim_tolerance_degrees <= 90):
         raise ValueError("aim_tolerance_degrees must be in (0, 90]")
     parts = demo.parts
     encounters, players = [], []
     first_id = 1
+    next_exchange_id = 1
     for index, part in enumerate(parts):
-        fights, participants = _recording(
-            part, first_id, part.seconds_to_tick(max_gap_seconds), aim_tolerance_degrees
+        skirmish = episode = None
+        if scale != "exchange":
+            skirmish = _Neighborhood(
+                part.seconds_to_tick(skirmish_gap_seconds), skirmish_radius, skirmish_max_height
+            )
+        if scale == "episode":
+            episode = _Neighborhood(
+                part.seconds_to_tick(episode_gap_seconds), episode_radius, episode_max_height
+            )
+        fights, participants, next_exchange_id = _recording(
+            part,
+            first_id,
+            next_exchange_id,
+            part.seconds_to_tick(max_gap_seconds),
+            aim_tolerance_degrees,
+            skirmish,
+            episode,
         )
         if len(parts) == 1:
             return fights, participants

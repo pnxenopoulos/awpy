@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.7.0
+
+- `Demo.encounters()` and `awpy.encounters.find()` now default to `scale="skirmish"`.
+  Nearby exchanges that share a player can form one fight, so encounter counts and IDs can change.
+  Use `scale="exchange"` to reproduce 3.6.0 results.
+- Use `scale="episode"` to group nearby skirmishes, including fights involving different players.
+  Skirmishes and episodes each have configurable time, distance, and height limits.
+  Both include `source_encounter_ids` for looking up their constituent exchanges.
+- Nonlethal utility damage can attach to one nearby skirmish. Isolated utility damage remains
+  available at exchange scale, and lethal utility can start a skirmish.
+
 ## 3.6.0
 
 - Player WPA combines ordinary kills and nonlethal hits in `damage_wpa`, including the victim's loss.

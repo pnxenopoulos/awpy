@@ -202,9 +202,15 @@ def test_map_control_excludes_other_parts_occluders(multipart_control: SimpleNam
 def test_multipart_encounters_match_each_recording(multipart: Demo) -> None:
     fights, players = multipart.encounters(max_gap_seconds=0.75)
     offset = 0
+    exchange_offset = 0
     for index, part in enumerate(multipart.parts):
         single, participants = encounters.find(part, max_gap_seconds=0.75)
         for combined, local in ((fights, single), (players, participants)):
             actual = combined.filter(pl.col("part") == index).drop("part")
+            if "source_encounter_ids" in local.columns:
+                local = local.with_columns(
+                    pl.col("source_encounter_ids").list.eval(pl.element() + exchange_offset)
+                )
             assert_frame_equal(actual, local.with_columns(pl.col("encounter_id") + offset))
         offset += single.height
+        exchange_offset += part.encounters(scale="exchange", max_gap_seconds=0.75)[0].height

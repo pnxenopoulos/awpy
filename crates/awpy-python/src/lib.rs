@@ -579,16 +579,33 @@ impl Demo {
     }
 
     #[doc = stub_doc!("Demo.encounters")]
-    #[pyo3(signature = (*, max_gap_seconds=1.5, aim_tolerance_degrees=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, scale="skirmish", max_gap_seconds=1.5, aim_tolerance_degrees=None,
+        skirmish_gap_seconds=4.0, skirmish_radius=650.0, skirmish_max_height=128.0,
+        episode_gap_seconds=8.0, episode_radius=800.0, episode_max_height=128.0))]
     fn encounters(
         slf: PyRef<'_, Self>,
+        scale: &str,
         max_gap_seconds: f64,
         aim_tolerance_degrees: Option<f64>,
+        skirmish_gap_seconds: f64,
+        skirmish_radius: f64,
+        skirmish_max_height: f64,
+        episode_gap_seconds: f64,
+        episode_radius: f64,
+        episode_max_height: f64,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let options = PyDict::new(py);
+        options.set_item("scale", scale)?;
         options.set_item("max_gap_seconds", max_gap_seconds)?;
         options.set_item("aim_tolerance_degrees", aim_tolerance_degrees)?;
+        options.set_item("skirmish_gap_seconds", skirmish_gap_seconds)?;
+        options.set_item("skirmish_radius", skirmish_radius)?;
+        options.set_item("skirmish_max_height", skirmish_max_height)?;
+        options.set_item("episode_gap_seconds", episode_gap_seconds)?;
+        options.set_item("episode_radius", episode_radius)?;
+        options.set_item("episode_max_height", episode_max_height)?;
         Ok(py
             .import("awpy.encounters")?
             .getattr("find")?

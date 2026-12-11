@@ -200,7 +200,7 @@ Encounter IDs apply to one search. For a custom search, pass both tables to
 `encounter_gif()`. You can use the same tables for several clips.
 
 ```python
-tables = demo.encounters(max_gap_seconds=0.75)
+tables = demo.encounters(scale="exchange", max_gap_seconds=0.75)
 encounter_id = tables[0]["encounter_id"][0]
 path = plot.encounter_gif(demo, encounter_id, "fight.gif", encounters=tables, speed=0.5)
 ```
