@@ -1,8 +1,11 @@
 """Tests for awpy.win_prob using synthetic demos and models."""
 
 import json
+import sys
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import unquote
 
 import polars as pl
 import pytest
@@ -529,19 +532,25 @@ def model_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Serve one release from a fake download. Return the requested URLs."""
     requests = []
     context = b"the release context"
-    manifest = {
-        "schema_version": 1,
-        "tag": f"model/{win_prob.DEFAULT_MODEL}",
-        "target": "round_end_reason",
-        "assets": {"round-end-reason-context.parquet": sha256(context).hexdigest()},
+    bodies = {
+        "round-end-reason-context.parquet": context,
+        "model.cbm": b"model",
+        "features.json": b"schema",
     }
 
     def download(url: str, destination: Path) -> Path:
         requests.append(url)
         if url.endswith("/model-manifest.json"):
+            tag = unquote(url.split("/")[-2])
+            manifest = {
+                "schema_version": 1,
+                "tag": tag,
+                "target": "round_winner" if "round-win/" in tag else "round_end_reason",
+                "assets": {name: sha256(body).hexdigest() for name, body in bodies.items()},
+            }
             destination.write_text(json.dumps(manifest), encoding="utf-8")
         else:
-            destination.write_bytes(context)
+            destination.write_bytes(bodies[destination.name])
         return destination
 
     monkeypatch.setattr(data, "AWPY_DATA_DIR", tmp_path)
@@ -550,18 +559,23 @@ def model_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def test_get_model_uses_the_verified_cached_context(model_cache: list[str]) -> None:
-    path = win_prob.get_model()
-    assert win_prob.get_model() == path
+    path = win_prob.get_model("kumo-round-end/v1.0.0")
+    assert win_prob.get_model("kumo-round-end/v1.0.0") == path
     assert path.read_bytes() == b"the release context"
     assert len(model_cache) == 2
     assert data.local_versions() == []
 
 
 def test_cli_downloads_versioned_model(model_cache: list[str]) -> None:
-    result = CliRunner().invoke(app, ["models", "get", win_prob.DEFAULT_MODEL])
+    result = CliRunner().invoke(app, ["models", "get"])
     assert result.exit_code == 0, result.output
     assert Path(result.output.strip()).is_file()
-    assert model_cache[0].endswith("model%2Fkumo-round-end%2Fv1.0.0/model-manifest.json")
+    assert model_cache[0].endswith("model%2Fcatboost-round-win%2Fv3.0.0/model-manifest.json")
+    assert model_cache[3].endswith("model%2Fcatboost-round-end%2Fv2.0.0/model-manifest.json")
+    path = win_prob.get_model()
+    assert path.name == "model.cbm"
+    assert path.with_name("features.json").is_file()
+    assert len(model_cache) == 6
 
 
 def test_get_model_rejects_bad_checksum(
@@ -571,11 +585,83 @@ def test_get_model_rejects_bad_checksum(
 
     def corrupt_context(url: str, destination: Path) -> Path:
         download(url, destination)
-        if url.endswith(".parquet"):
+        if url.endswith("/features.json"):
             destination.write_bytes(b"corrupt")
         return destination
 
     monkeypatch.setattr(data, "_download", corrupt_context)
     with pytest.raises(ValueError, match="checksum mismatch"):
         win_prob.get_model()
-    assert list(data.AWPY_DATA_DIR.rglob("*.parquet")) == []
+    assert list(data.AWPY_DATA_DIR.rglob("*.cbm")) == []
+    assert list(data.AWPY_DATA_DIR.rglob("features.json")) == []
+
+
+def test_catboost_features_use_only_observed_clocks_and_movement(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(data, "AWPY_DATA_DIR", tmp_path)
+    demo = round_demo()
+    monkeypatch.setattr(demo, "tick_rate", 2)
+    states = features_at(demo, [14, 15, 16, 17, 19], postplant=True)
+    assert states.select(
+        "bomb_seconds_left",
+        "defuse_seconds_left",
+        "active_defuse_duration",
+        "active_defuse_margin",
+        "new_defuse_margin",
+        "nearest_ct_closing_speed",
+        "fastest_defuser_closing_speed",
+        "defuse_eta_uses_nav",
+    ).rows() == [
+        (None,) * 8,
+        (40, None, None, None, 35, None, None, 0),
+        (39.5, None, None, None, 34.5, None, None, 0),
+        (39, 5, 5, 34, 34, None, None, 0),
+        (38, None, None, None, 33, 0, 0, 0),
+    ]
+
+
+def test_default_catboost_scores_in_release_order_and_preserves_side_totals(tmp_path, monkeypatch):
+    models = tmp_path / "models"
+    columns = ["bombsite=B", "bombsite=A", "bomb_seconds_left"]
+    classes = ["T", "CT"]
+    reasons = sorted(win_prob.ROUND_END_REASONS)
+    for model_id, names in [
+        (win_prob.DEFAULT_MODEL, classes),
+        ("catboost-round-end/v2.0.0", reasons),
+    ]:
+        directory = models / model_id
+        directory.mkdir(parents=True)
+        (directory / "model.cbm").touch()
+        schema = {
+            "classes": names,
+            "features": ["bombsite", "bomb_seconds_left"],
+            "categories": {"bombsite": ["B", "A"]},
+            "input_columns": columns,
+            "numeric_missing_value": -1,
+        }
+        if names == classes:
+            schema["uncontested_defuse"] = {"ct_probability": 0.99}
+        (directory / "features.json").write_text(json.dumps(schema))
+
+    class Classifier:
+        feature_names_ = columns
+
+        def load_model(self, path):
+            self.classes_ = json.loads(Path(path).with_name("features.json").read_text())["classes"]
+
+        def predict_proba(self, inputs, thread_count):
+            assert inputs.tolist() == [[0, 0, -1], [0, 1, 39.5]]
+            return [[0.2, 0.8] if self.classes_ == classes else [0.3, 0.25, 0.25, 0.1, 0.1]] * 2
+
+    monkeypatch.setattr(data, "AWPY_DATA_DIR", tmp_path)
+    monkeypatch.setitem(sys.modules, "catboost", SimpleNamespace(CatBoostClassifier=Classifier))
+    states = features_at(round_demo(), [14, 17], postplant=True).with_columns(t_dead=5, t_live_hp=0)
+    monkeypatch.setattr(win_prob, "features_at", lambda *args, **kwargs: states)
+    model = win_prob.load_model()
+    assert model.model_id == "catboost-round-win/v3.0.0"
+    predictions = model.predict(round_demo(), ticks=[17, 14, 17])
+    assert predictions["ct_win_probability"].to_list() == [0.99, 0.8, 0.99]
+    assert predictions["bomb_defusal"].to_list() == pytest.approx([0.594, 0.48, 0.594])
+    assert predictions["bomb_exploded"].to_list() == pytest.approx([0.005, 0.1, 0.005])
+    assert predictions.select(
+        pl.sum_horizontal(win_prob.ROUND_END_REASONS)
+    ).to_series().to_list() == pytest.approx([1, 1, 1])

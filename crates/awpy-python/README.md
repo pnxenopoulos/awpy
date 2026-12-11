@@ -78,14 +78,14 @@ fig.savefig("deaths.png")
 
 ```sh
 uv add 'awpy[win-prob,plot]'
-uv run awpy models get kumo-round-end/v1.0.0
+uv run awpy models get
 ```
 
 ```python
 from awpy import Demo, plot, win_prob
 
 demo = Demo("match.dem")
-model = win_prob.load_model("kumo-round-end/v1.0.0")
+model = win_prob.load_model()
 round_num, tick = demo.rounds.select("round_num", "freeze_end_tick").drop_nulls().row(0)
 print(model.predict(demo, ticks=tick))
 print(model.wpa(demo, round_num=round_num))

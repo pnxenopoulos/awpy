@@ -217,6 +217,34 @@ fn to_py_err(e: awpy::Error) -> PyErr {
     }
 }
 
+fn ticking_bomb_clock(ctx: &Context) -> Option<(f32, Option<f32>, Option<f32>)> {
+    let serializer = ctx.serializers().get("CPlantedC4")?;
+    let key = |name| serializer.resolve_field_key(name);
+    let bomb = ctx
+        .entities()
+        .iter()
+        .map(|(_, entity)| entity)
+        .find(|entity| {
+            entity.active
+                && entity.class_name.as_ref() == "CPlantedC4"
+                && entity.get_bool(key("m_bBombTicking"))
+        })?;
+    let seconds = |name| {
+        let field = key(name);
+        bomb.field_value(field)?;
+        let value = bomb.get_f32(field);
+        (value.is_finite() && value > 0.0).then_some(value)
+    };
+    let fuse = seconds("m_flTimerLength")?;
+    if !bomb.get_bool(key("m_bBeingDefused")) {
+        return Some((fuse, None, None));
+    }
+    let margin = seconds("m_flC4Blow")
+        .zip(seconds("m_flDefuseCountDown"))
+        .map(|(blow, defuse)| blow - defuse);
+    Some((fuse, seconds("m_flDefuseLength"), margin))
+}
+
 #[doc = stub_doc!("Demo")]
 #[pyclass(weakref)]
 struct Demo {
@@ -425,6 +453,39 @@ impl Demo {
         self.recording.parser.tickrate()
     }
 
+    /// C4 clock changes used by post-plant win probability features.
+    fn _bomb_clocks(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.cached_frame(py, "_bomb_clocks", || {
+            let mut ticks = Vec::new();
+            let mut fuses = Vec::new();
+            let mut lengths = Vec::new();
+            let mut margins = Vec::new();
+            let mut previous = None;
+            self.recording
+                .parser
+                .run_to_end_filtered(&HashSet::from(["CPlantedC4"]), |ctx| {
+                    let current = ticking_bomb_clock(ctx);
+                    if current != previous {
+                        let (fuse, length, margin) =
+                            current.map(|(f, l, m)| (Some(f), l, m)).unwrap_or_default();
+                        ticks.push(ctx.tick());
+                        fuses.push(fuse);
+                        lengths.push(length);
+                        margins.push(margin);
+                        previous = current;
+                    }
+                })
+                .map_err(to_py_err)?;
+            df_from_columns(vec![
+                Column::new("tick".into(), ticks),
+                Column::new("_fuse".into(), fuses),
+                Column::new("active_defuse_duration".into(), lengths),
+                Column::new("active_defuse_margin".into(), margins),
+            ])
+            .map_err(polars_err)
+        })
+    }
+
     #[doc = stub_doc!("Demo.tick_to_seconds")]
     fn tick_to_seconds(&self, tick: i32) -> f64 {
         f64::from(tick) / f64::from(self.recording.parser.tickrate())
@@ -579,16 +640,33 @@ impl Demo {
     }
 
     #[doc = stub_doc!("Demo.encounters")]
-    #[pyo3(signature = (*, max_gap_seconds=1.5, aim_tolerance_degrees=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (*, scale="skirmish", max_gap_seconds=1.5, aim_tolerance_degrees=None,
+        skirmish_gap_seconds=4.0, skirmish_radius=650.0, skirmish_max_height=128.0,
+        episode_gap_seconds=8.0, episode_radius=800.0, episode_max_height=128.0))]
     fn encounters(
         slf: PyRef<'_, Self>,
+        scale: &str,
         max_gap_seconds: f64,
         aim_tolerance_degrees: Option<f64>,
+        skirmish_gap_seconds: f64,
+        skirmish_radius: f64,
+        skirmish_max_height: f64,
+        episode_gap_seconds: f64,
+        episode_radius: f64,
+        episode_max_height: f64,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let options = PyDict::new(py);
+        options.set_item("scale", scale)?;
         options.set_item("max_gap_seconds", max_gap_seconds)?;
         options.set_item("aim_tolerance_degrees", aim_tolerance_degrees)?;
+        options.set_item("skirmish_gap_seconds", skirmish_gap_seconds)?;
+        options.set_item("skirmish_radius", skirmish_radius)?;
+        options.set_item("skirmish_max_height", skirmish_max_height)?;
+        options.set_item("episode_gap_seconds", episode_gap_seconds)?;
+        options.set_item("episode_radius", episode_radius)?;
+        options.set_item("episode_max_height", episode_max_height)?;
         Ok(py
             .import("awpy.encounters")?
             .getattr("find")?
