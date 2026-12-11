@@ -14,6 +14,7 @@ import polars as pl
 import typer
 
 from awpy import Demo, InvalidDemoError, __version__, data
+from awpy.win_prob import DEFAULT_MODEL
 
 app = typer.Typer(
     name="awpy",
@@ -244,10 +245,10 @@ app.add_typer(models, name="models")
 
 @models.command("get")
 def get_model(
-    model: Annotated[str, typer.Argument(help="Model ID, such as kumo-round-end/v1.0.0.")],
-    force: Annotated[bool, typer.Option("--force", help="Download the context again.")] = False,
+    model: Annotated[str, typer.Argument(help="Versioned model ID.")] = DEFAULT_MODEL,
+    force: Annotated[bool, typer.Option("--force", help="Download the assets again.")] = False,
 ) -> None:
-    """Download and verify a round-end model context."""
+    """Download and verify the win probability model assets."""
     from awpy.win_prob import get_model as download_model
 
     try:

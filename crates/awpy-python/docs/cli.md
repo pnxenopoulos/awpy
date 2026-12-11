@@ -60,12 +60,12 @@ awpy clear 2000873   # delete one cached release (--all for everything)
 ## Download a win probability model with the Awpy CLI
 
 ```sh
-awpy models get kumo-round-end/v1.0.0
+awpy models get
 ```
 
-The command downloads the model context, verifies its checksum, and keeps it in
-the cache. To download the context again, add `--force`. For predictions and
-plots, see {doc}`win-prob`.
+This downloads the default CatBoost round-win and round-end models and verifies
+their SHA-256 checksums. Pass a release ID to select a model, or add `--force` to
+refresh the cached files. For predictions and plots, see {doc}`win-prob`.
 
 <a id="parser-internals-awpy-dev"></a>
 

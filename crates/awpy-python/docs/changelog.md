@@ -2,6 +2,11 @@
 
 ## 3.7.0
 
+- Win probability predictions, WPA and round plots now default to `catboost-round-win/v3.0.0`.
+  The five reason columns use `catboost-round-end/v2.0.0` to divide each side's win probability
+  among its possible outcomes. Pass `"kumo-round-end/v1.0.0"` to reproduce the previous model.
+  Run `awpy models get` to cache the default models.
+
 - `Demo.encounters()` and `awpy.encounters.find()` now default to `scale="skirmish"`.
   Nearby exchanges that share a player can form one fight, so encounter counts and IDs can change.
   Use `scale="exchange"` to reproduce 3.6.0 results.

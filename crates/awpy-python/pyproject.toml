@@ -26,7 +26,7 @@ dependencies = ["polars>=2.0,<3", "typer>=0.12"]
 
 [project.optional-dependencies]
 plot = ["matplotlib>=3.8"]
-win-prob = ["structured-data-models==0.2.1", "torch>=2.7,<3"]
+win-prob = ["catboost>=1.2.10,<2", "structured-data-models==0.2.1", "torch>=2.7,<3"]
 
 [project.urls]
 Documentation = "https://awpy.readthedocs.io/"

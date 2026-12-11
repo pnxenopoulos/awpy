@@ -74,6 +74,17 @@ class RoundDemo:
     def load(self, *datasets: str) -> None:
         pass
 
+    def _bomb_clocks(self) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "tick": [15, 17, 19],
+                "_fuse": [40.0, 40.0, 40.0],
+                "active_defuse_duration": [None, 5.0, None],
+                "active_defuse_margin": [None, 34.0, None],
+            },
+            schema_overrides={"tick": pl.Int32},
+        )
+
     def snapshots(self, *, ticks: list[int]) -> pl.DataFrame:
         players = ((CT, 70, 3, 4, 0, "m4a1"), (T, 90, 0, 0, 12, "ak47"), (T, 0, 0, 0, 0, "ak47"))
         return pl.DataFrame(

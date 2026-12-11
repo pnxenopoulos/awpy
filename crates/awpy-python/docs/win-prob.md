@@ -27,36 +27,34 @@ Use one tick, a sequence of ticks, or a Polars Series. For a multipart demo, set
 Each tick must have a CT or T snapshot between `freeze_end_tick` and `end_tick`, inclusive.
 The result contains one row per requested tick, in input order.
 
-The default model is `kumo-round-end/v1.0.0`. On first use, Awpy downloads the context file and checks its SHA-256 checksum.
-The default cache directory is `~/.awpy/models/`. Set `AWPY_DATA_DIR` to change the data directory.
-Use `awpy models get kumo-round-end/v1.0.0` to download the context in advance.
-Kumo gets its pretrained model from Hugging Face. To select the CPU, use `load_model(device="cpu")`.
+The default is `catboost-round-win/v3.0.0`. Predictions, WPA and round plots use this CPU model.
+Awpy downloads the model and its companion round-end classifier on first use, verifies their SHA-256
+checksums and caches them in `~/.awpy/models/`. Run `awpy models get` to download both in advance.
+Set `AWPY_DATA_DIR` to change the cache root.
+
+To reproduce predictions from the previous default, use `win_prob.load_model("kumo-round-end/v1.0.0")`.
+Kumo uses the released context and its pretrained checkpoint from Hugging Face.
 
 (round-probability)=
 ## How Awpy calculates team win probability
 
-The model context is a table of past round states. Each row contains the inputs and the observed round-end reason.
-The default release contains 2,048 context rows. Awpy fits the pretrained KumoTabular small classifier to this context with eight estimators and random seed 42. [Model release](https://github.com/pnxenopoulos/cs2-win-prob/releases/tag/model%2Fkumo-round-end%2Fv1.0.0)
+The round-win model predicts `ct_win_probability`. The complement is `t_win_probability`. With
+other inputs fixed, giving a CT a defuse kit cannot decrease the CT win estimate. When all Ts are
+dead and a live CT is defusing with time to finish, the release uses its empirical CT win
+estimate of 99.58%. [Round-win model release](https://github.com/pnxenopoulos/cs2-win-prob/releases/tag/model%2Fcatboost-round-win%2Fv3.0.0)
 
-For each requested tick, the eight estimators produce scores for the possible round-end reasons.
-Kumo takes the mean score for each reason. It applies the softmax function to these means.
-For a reason with mean score `s`, its probability is `exp(s) / sum(exp(each mean score))`. The probabilities sum to 1.
+The round-end model supplies the relative likelihood of the reasons **within each side's wins**.
+For example, if CT has a 60% chance to win and defusals account for half the CT outcomes in the
+round-end model, `bomb_defusal` is 30%. Defusal, T elimination and time expiry sum to the CT
+probability. Explosion and CT elimination sum to the T probability. The largest of the five
+probabilities determines `predicted_round_end_reason`. [Round-end model release](https://github.com/pnxenopoulos/cs2-win-prob/releases/tag/model%2Fcatboost-round-end%2Fv2.0.0)
 
-| Output column | Calculation |
-| --- | --- |
-| `ct_win_probability` | `bomb_defusal + t_eliminated + time_ran_out` |
-| `t_win_probability` | `bomb_exploded + ct_eliminated` |
-| `predicted_round_end_reason` | The reason with the highest individual probability. |
-
-Each name in the sums is a probability column. A reason absent from the context has probability zero.
-For example, defusal at 0.25, T elimination at 0.30, and time expiry at 0.10 give CT a 0.65 win probability.
-An explosion can still be the most probable single outcome at 0.35.
 `predict()` returns model estimates through the recorded end tick. WPA uses the observed winner when an event decides the round.
 
 ### Model inputs
 
-The default release uses 46 inputs. Awpy reads the map, phase, and bombsite as categories. It passes the other inputs as numbers.
-A context must contain the 38 base inputs. A compatible context can omit any of the eight additional inputs below.
+The default release uses 54 inputs. Awpy one-hot encodes map, phase and bombsite in the release's
+feature order. Unknown or missing categories are all zeros. Missing numerical inputs are encoded as −1.
 
 **Round and bomb inputs**
 
@@ -67,7 +65,7 @@ A context must contain the 38 base inputs. A compatible context can omit any of 
 | `time_since_phase_start` | Seconds since freeze end before the plant. Seconds since plant completion after the plant. |
 
 Awpy calculates seconds as `(tick − phase_start_tick) / tick_rate`.
-The map names are `de_ancient`, `de_anubis`, `de_cache`, `de_dust2`, `de_inferno`, `de_mirage`, `de_nuke`, `de_overpass`, `de_train`, and `de_vertigo`.
+The default model has map indicators for Ancient, Anubis, Cache, Dust II, Inferno, Mirage and Nuke.
 
 **Team inputs**
 
@@ -101,6 +99,13 @@ The AWP has its own count.
 
 Awpy uses the planter's position at plant completion as the bomb position. Distance is in Hammer units.
 The distance is null before the plant or when the side has no live player with a valid distance.
+
+After the plant, Awpy also reads the C4 fuse, active defuse duration and deadline. These yield the
+bomb and defuse seconds remaining and the time margin for an active defuse. Every half second, Awpy
+estimates the fastest new defuse from each live CT's position and kit, and measures how quickly
+the nearest CT and the fastest potential defuser have closed on the bomb over the last two seconds.
+Travel estimates use a cached map navigation mesh when a route exists, with straight-line distance
+as the fallback. The model receives both the new defuse margin and whether the estimate used a route.
 
 (player-wpa)=
 ## How Awpy calculates player WPA

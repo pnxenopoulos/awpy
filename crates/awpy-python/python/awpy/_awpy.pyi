@@ -264,6 +264,9 @@ class Demo:
                 demo.events["player_ping"]
         """
 
+    def _bomb_clocks(self) -> pl.DataFrame:
+        """Read changes to the ticking C4's fuse and active defuse timers."""
+        ...
     def ticks(
         self, props: list[str] | None = ..., players_only: bool = ..., *, part: int | None = ...
     ) -> pl.DataFrame:

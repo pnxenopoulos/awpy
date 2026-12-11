@@ -1,4 +1,4 @@
-"""Build the replay features for the cs2-win-prob Kumo context.
+"""Build the replay features for cs2-win-prob models.
 
 Keep the features the same as ``cs_win_prob.data_preparation``.
 """
@@ -8,6 +8,7 @@ from bisect import bisect_left, bisect_right
 import polars as pl
 
 from awpy._awpy import Demo
+from awpy._win_prob_postplant import movement_samples, postplant_features
 
 SIDES = ("counter-terrorist", "terrorist")
 
@@ -142,7 +143,7 @@ def planted_bombs(demo: Demo) -> pl.DataFrame:
     )
 
 
-def features_at(demo: Demo, ticks: list[int]) -> pl.DataFrame:
+def features_at(demo: Demo, ticks: list[int], *, postplant: bool = False) -> pl.DataFrame:
     """Build the model inputs at sorted, unique ticks.
 
     Omit the ticks that have no CT or T player snapshot.
@@ -182,11 +183,25 @@ def features_at(demo: Demo, ticks: list[int]) -> pl.DataFrame:
         orient="row",
     ).join(plants, on="_plant_tick", how="left", maintain_order="left")
 
-    players = (
-        demo.snapshots(ticks=ticks)
-        .filter(pl.col("side").is_in(SIDES))
-        .join(samples.select("tick", "_plant_tick", "_bomb_x", "_bomb_y", "_bomb_z"), on="tick")
+    snapshot_ticks = ticks
+    step = max(1, int(tick_rate / 2 + 0.5))
+    if postplant:
+        planted = movement_samples(samples, step)
+        snapshot_ticks = sorted(
+            set(ticks).union(planted["_movement_tick"], planted["_previous_tick"].drop_nulls())
+        )
+    snapshots = demo.snapshots(ticks=snapshot_ticks).filter(pl.col("side").is_in(SIDES))
+    players = snapshots.join(
+        samples.select("tick", "_plant_tick", "_bomb_x", "_bomb_y", "_bomb_z"), on="tick"
     )
-    return samples.join(
+    states = samples.join(
         players.group_by("tick").agg(**_PLAYER_FEATURES), on="tick", maintain_order="left"
     ).select("tick", "round_num", *FEATURE_COLUMNS)
+    if postplant:
+        return states.join(
+            postplant_features(demo, planted, snapshots, step),
+            on="tick",
+            how="left",
+            maintain_order="left",
+        )
+    return states

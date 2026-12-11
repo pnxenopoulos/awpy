@@ -23,7 +23,8 @@ from awpy._win_prob_features import (
 
 __all__ = ["DEFAULT_MODEL", "ROUND_END_REASONS", "RoundEndModel", "get_model", "load_model"]
 
-DEFAULT_MODEL = "kumo-round-end/v1.0.0"
+DEFAULT_MODEL = "catboost-round-win/v3.0.0"
+_REASON_MODEL = "catboost-round-end/v2.0.0"
 #: The round-end reasons that the model predicts.
 ROUND_END_REASONS = (
     "bomb_defusal",
@@ -36,7 +37,8 @@ _CT_REASONS = ("bomb_defusal", "t_eliminated", "time_ran_out")
 _T_REASONS = ("ct_eliminated", "bomb_exploded")
 _REPO = "pnxenopoulos/cs2-win-prob"
 _MODEL_ID = re.compile(
-    r"kumo-round-end/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
+    r"(?:catboost-round-(?:win|end)|kumo-round-end)/v[0-9]+\.[0-9]+\.[0-9]+"
+    r"(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
 )
 _CONTEXT = "round-end-reason-context.parquet"
 _CONTEXT_METADATA = "cs_win_prob.kumo.v1"
@@ -53,24 +55,33 @@ _OUTPUT_SCHEMA = {
 
 
 def get_model(model: str = DEFAULT_MODEL, *, force: bool = False) -> Path:
-    """Get the Kumo context file. Verify the checksum after a download.
+    """Download and verify a model and the assets needed for its predictions.
 
     Args:
-        model: Model ID, for example ``kumo-round-end/v1.0.0``.
-        force: If ``True``, download a new copy of the context.
+        model: Versioned release ID. Defaults to the CatBoost round-win model.
+        force: If ``True``, download fresh copies of the assets.
 
     Returns:
-        The path to the Parquet file in the Awpy cache.
+        The path to the CatBoost model or Kumo context in the Awpy cache.
 
     Raises:
         ValueError: If the ID, manifest, or checksum is not valid.
         FileNotFoundError: If the release or context does not exist.
         OSError: If the download or the cache write fails.
     """
+    path = _get_release(model, force)
+    if model.startswith("catboost-round-win/"):
+        _get_release(_REASON_MODEL, force)
+    return path
+
+
+def _get_release(model: str, force: bool) -> Path:
     if not _MODEL_ID.fullmatch(model):
-        raise ValueError("expected a model ID such as kumo-round-end/v1.0.0")
-    target = data.AWPY_DATA_DIR / "models" / model / _CONTEXT
-    if target.is_file() and not force:
+        raise ValueError(f"expected a model ID such as {DEFAULT_MODEL}")
+    files = ("model.cbm", "features.json") if model.startswith("catboost-") else (_CONTEXT,)
+    destination = data.AWPY_DATA_DIR / "models" / model
+    target = destination / files[0]
+    if not force and all((destination / name).is_file() for name in files):
         return target
     tag = f"model/{model}"
     url = f"https://github.com/{_REPO}/releases/download/{quote(tag, safe='')}"
@@ -82,20 +93,23 @@ def get_model(model: str = DEFAULT_MODEL, *, force: bool = False) -> Path:
                 f"{url}/model-manifest.json", directory / "manifest.json"
             )
             manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-            expected = {"schema_version": 1, "tag": tag, "target": _TARGET}
+            target_name = "round_winner" if model.startswith("catboost-round-win/") else _TARGET
+            expected = {"schema_version": 1, "tag": tag, "target": target_name}
             if not isinstance(manifest, dict) or {k: manifest.get(k) for k in expected} != expected:
                 raise ValueError(f"invalid model manifest for {model}")
             assets = manifest.get("assets")
-            checksum = assets.get(_CONTEXT) if isinstance(assets, dict) else None
-            if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
-                raise ValueError(f"missing context checksum for {model}")
-            context = data._download(f"{url}/{_CONTEXT}", directory / _CONTEXT)
+            for name in files:
+                checksum = assets.get(name) if isinstance(assets, dict) else None
+                if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                    raise ValueError(f"missing {name} checksum for {model}")
+                path = data._download(f"{url}/{name}", directory / name)
+                with path.open("rb") as file:
+                    if file_digest(file, "sha256").hexdigest() != checksum:
+                        raise ValueError(f"{name} checksum mismatch for {model}")
         except FileNotFoundError as exc:
             raise FileNotFoundError(f"model {model} is unavailable from {_REPO}") from exc
-        with context.open("rb") as file:
-            if file_digest(file, "sha256").hexdigest() != checksum:
-                raise ValueError(f"context checksum mismatch for {model}")
-        context.replace(target)
+        for name in reversed(files):
+            (directory / name).replace(destination / name)
     return target
 
 
@@ -147,9 +161,16 @@ def _load_scorer(model_id: str, device: str | None) -> Callable[[pl.DataFrame], 
 class RoundEndModel:
     """A model for round outcomes and player WPA. Use :func:`load_model` to load it."""
 
-    def __init__(self, model_id: str, score: Callable[[pl.DataFrame], pl.DataFrame]) -> None:
+    def __init__(
+        self,
+        model_id: str,
+        score: Callable[[pl.DataFrame], pl.DataFrame],
+        *,
+        postplant: bool = False,
+    ) -> None:
         self.model_id = model_id
         self._score = score
+        self._postplant = postplant
 
     def predict(
         self, demo: Demo, *, ticks: int | Sequence[int] | pl.Series, part: int | None = None
@@ -274,14 +295,14 @@ class RoundEndModel:
         """
         if not ticks:
             return pl.DataFrame(schema=_OUTPUT_SCHEMA)
-        states = features_at(recording, sorted(set(ticks)))
+        states = features_at(recording, sorted(set(ticks)), postplant=self._postplant)
         if not allow_missing and (missing := set(ticks) - set(states["tick"])):
             raise ValueError(f"no CT or T player snapshot at tick {min(missing)}")
         if states.is_empty():
             return pl.DataFrame(schema=_OUTPUT_SCHEMA)
         scores = pl.concat([self._score(batch) for batch in states.iter_slices(n_rows=256)])
-        if scores.height != states.height or not set(scores.columns) <= set(ROUND_END_REASONS):
-            raise ValueError("Kumo returned an unexpected round-end probability table")
+        if scores.height != states.height or not set(scores.columns) <= {*ROUND_END_REASONS, "CT"}:
+            raise ValueError("model returned an unexpected round-end probability table")
         # Kumo omits the reasons that are not in the context.
         reasons = scores.select(
             pl.col(name).cast(pl.Float64) if name in scores.columns else pl.lit(0.0).alias(name)
@@ -294,8 +315,12 @@ class RoundEndModel:
                 predicted_round_end_reason=pl.concat_list(ROUND_END_REASONS)
                 .list.arg_max()
                 .replace_strict(dict(enumerate(ROUND_END_REASONS)), return_dtype=pl.String),
-                ct_win_probability=pl.sum_horizontal(_CT_REASONS),
-                t_win_probability=pl.sum_horizontal(_T_REASONS),
+                ct_win_probability=scores["CT"]
+                if "CT" in scores
+                else pl.sum_horizontal(_CT_REASONS),
+                t_win_probability=1 - scores["CT"]
+                if "CT" in scores
+                else pl.sum_horizontal(_T_REASONS),
             )
         )
         return (
@@ -306,11 +331,12 @@ class RoundEndModel:
 
 
 def load_model(model: str = DEFAULT_MODEL, *, device: str | None = None) -> RoundEndModel:
-    """Load a round-end model. Download its context if it is not in the cache.
+    """Load a versioned model, downloading missing assets to the Awpy cache.
 
     Args:
-        model: Model ID, for example ``kumo-round-end/v1.0.0``.
-        device: PyTorch device. The default is CUDA if it is available, or CPU.
+        model: Model ID. The default is ``catboost-round-win/v3.0.0``.
+        device: CatBoost uses CPU. Kumo accepts a PyTorch device and defaults to CUDA
+            when available.
 
     Returns:
         A model that is ready to score ticks. Reuse this model for subsequent queries.
@@ -321,4 +347,36 @@ def load_model(model: str = DEFAULT_MODEL, *, device: str | None = None) -> Roun
     Notes:
         Kumo downloads its pretrained checkpoint if the Hugging Face cache does not contain it.
     """
-    return RoundEndModel(model, _load_scorer(model, device))
+    if not _MODEL_ID.fullmatch(model):
+        raise ValueError(f"expected a model ID such as {DEFAULT_MODEL}")
+    if model.startswith("kumo-"):
+        return RoundEndModel(model, _load_scorer(model, device))
+    if device not in (None, "cpu"):
+        raise ValueError("CatBoost predictions require device='cpu'")
+
+    from awpy._win_prob_catboost import scorer
+
+    if model.startswith("catboost-round-end/"):
+        return RoundEndModel(
+            model, scorer(get_model(model), set(ROUND_END_REASONS)), postplant=True
+        )
+    win_score = scorer(_get_release(model, False), {"T", "CT"})
+    reason_score = scorer(_get_release(_REASON_MODEL, False), set(ROUND_END_REASONS))
+
+    def score(states: pl.DataFrame) -> pl.DataFrame:
+        teams = win_score(states)
+        # Keep the reason mix conditional on each winner and the v3 side probabilities.
+        return (
+            reason_score(states)
+            .hstack(teams)
+            .select(
+                "CT",
+                *(
+                    pl.col(r) / pl.sum_horizontal(reasons) * pl.col(side)
+                    for side, reasons in (("CT", _CT_REASONS), ("T", _T_REASONS))
+                    for r in reasons
+                ),
+            )
+        )
+
+    return RoundEndModel(model, score, postplant=True)
