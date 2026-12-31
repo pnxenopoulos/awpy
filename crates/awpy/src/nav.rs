@@ -47,7 +47,9 @@ use std::path::Path;
 use crate::error::{Error, Result};
 use crate::geometry::Vec3;
 
+mod index;
 mod movement;
+pub use index::IndexedNav;
 pub use movement::JumpConnection;
 use movement::{distance, ground_speed};
 
@@ -175,6 +177,19 @@ struct LadderEnds {
     bottom: Vec<u32>,
     // Top position, bottom position, and climb length from the ladder record.
     geometry: Option<(Vec3, Vec3, f32)>,
+}
+
+fn containing_area<'a>(areas: impl IntoIterator<Item = &'a NavArea>, p: Vec3) -> Option<u32> {
+    let mut best: Option<(u32, f32)> = None;
+    for area in areas {
+        if area.contains_xy(p[0], p[1]) {
+            let dz = (area.centroid()[2] - p[2]).abs();
+            if best.is_none_or(|(_, best_dz)| dz < best_dz) {
+                best = Some((area.area_id, dz));
+            }
+        }
+    }
+    best.map(|(id, _)| id)
 }
 
 impl Nav {
@@ -325,17 +340,9 @@ impl Nav {
     /// tunnels), so among all areas whose polygon contains `(x, y)` this returns
     /// the one whose centroid height is closest to `p`'s Z — i.e. the floor the
     /// point is actually standing on.
+    /// For repeated lookups, build a spatial index once with [Self::indexed].
     pub fn find_area(&self, p: Vec3) -> Option<u32> {
-        let mut best: Option<(u32, f32)> = None;
-        for area in &self.areas {
-            if area.contains_xy(p[0], p[1]) {
-                let dz = (area.centroid()[2] - p[2]).abs();
-                if best.is_none_or(|(_, best_dz)| dz < best_dz) {
-                    best = Some((area.area_id, dz));
-                }
-            }
-        }
-        best.map(|(id, _)| id)
+        containing_area(&self.areas, p)
     }
 
     /// Distinct exits across polygon edges, ladders, and enabled jumps.

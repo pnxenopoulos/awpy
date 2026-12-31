@@ -5,16 +5,8 @@ use pbdems2::{DemoParser, PlaybackSession, PreparedPlayback, PropertyFilter};
 use crate::entity::{ClassInfo, SerializerContainer};
 use crate::error::Result;
 
-use super::super::adapter::MetadataUpdate;
 use super::{Context, Cs2Adapter, DEFAULT_TICK_INTERVAL, GameEvent, HEADER_SIZE, Parser};
 use crate::datasets::EventDatasetSelection;
-
-/// Compact state needed before a cold keyframe: no entity snapshots are cached.
-pub(crate) struct CombatBootstrap {
-    updates: Vec<MetadataUpdate>,
-    events: Vec<GameEvent>,
-    pub(crate) class_schema_changed: bool,
-}
 
 /// A keyframe-bounded decode range: `(start, end_tick)`, where `start` is a
 /// full-packet offset relative to the post-header stream, or `None` for the
@@ -24,7 +16,7 @@ pub type Segment = (Option<usize>, i32);
 /// Number of segments for a parallel pass: the CPU count, overridable via
 /// `AWPY_TICK_SEGMENTS` (read fresh so a test can force the serial path with
 /// `1`).
-pub(crate) fn segment_budget() -> usize {
+fn segment_budget() -> usize {
     std::env::var("AWPY_TICK_SEGMENTS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -70,9 +62,279 @@ impl Parser {
         Ok(self.prepared()?.initial_state().clone())
     }
 
+    /// Tick ranges are safe only for stable schemas and strictly ordered starts.
+    /// The underlying plan collapses to one segment on a clock rewind.
+    pub(crate) fn can_segment(&self) -> Result<bool> {
+        let budget = segment_budget();
+        if budget <= 1 {
+            return Ok(false);
+        }
+        let prepared = self.prepared()?;
+        let index = prepared.index();
+        Ok(!index.has_schema_changes()
+            && prepared.segment_plan(budget).len() > 1
+            && index
+                .full_packets()
+                .windows(2)
+                .all(|p| p[0].tick() < p[1].tick()))
+    }
+
+    /// Both consumers need the same ordered metadata. A combat pass can
+    /// supply the snapshot cache too, without making snapshot-only queries
+    /// decode events. Only the event initializer can wait for the snapshot cache.
+    pub(crate) fn prepare_snapshot_keyframes(&self, sparse: bool) -> Result<()> {
+        self.snapshot_keyframes.get_or_try_init(|| {
+            self.inspect_metadata(None, false, sparse)
+                .map(|a| a.keyframes)
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn combat_bootstrap(&self) -> Result<&[GameEvent]> {
+        let events = self.combat_bootstrap.get_or_try_init(|| {
+            self.dataset_events(&EventDatasetSelection::ALL.legacy_event_names(), false)
+        })?;
+        Ok(events)
+    }
+
+    /// Gather the requested events once in stream order, including messages
+    /// on a boundary tick before the full packet that starts its worker.
+    pub(crate) fn dataset_events(
+        &self,
+        names: &HashSet<&str>,
+        chat: bool,
+    ) -> Result<Vec<GameEvent>> {
+        if !chat && names.is_empty() {
+            self.prepare_snapshot_keyframes(false)?;
+            return Ok(Vec::new());
+        }
+        let adapter = self.inspect_metadata(Some(names), chat, false)?;
+        self.snapshot_keyframes
+            .get_or_try_init(|| -> Result<_> { Ok(adapter.keyframes) })?;
+        Ok(adapter.tick_events)
+    }
+
+    /// Find packet boundaries concurrently, then process metadata commands
+    /// in source order. Ordinary packets can update baselines omitted from
+    /// later full packets (#552). Events can precede a full packet on its tick.
+    fn inspect_metadata(
+        &self,
+        names: Option<&HashSet<&str>>,
+        chat: bool,
+        sparse: bool,
+    ) -> Result<Cs2Adapter> {
+        let prepared = self.prepared()?;
+        let budget = segment_budget();
+        let cuts: Vec<_> = prepared
+            .segment_plan(budget)
+            .into_iter()
+            .filter_map(|s| s.start_offset())
+            .collect();
+        let mut session = self.session()?;
+        let adapter = session.adapter_mut();
+        adapter.metadata_only = true;
+        let events = names.is_some();
+        adapter.collect_chat = chat;
+        if let Some(names) = names {
+            adapter.enable_legacy_events(names.iter().copied(), false);
+        }
+        if self.snapshot_keyframes.get().is_none() {
+            // A table snapshot owns its contents. Bound the number of extra
+            // copies on long recordings and always retain worker boundaries.
+            const SPARSE_SEGMENTS: usize = 128;
+            let starts = if sparse {
+                prepared
+                    .segment_plan(budget.max(SPARSE_SEGMENTS))
+                    .into_iter()
+                    .filter_map(|s| s.start_offset())
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            adapter.keyframes = cuts
+                .iter()
+                .copied()
+                .chain(starts)
+                .map(|o| (o, None))
+                .collect();
+        }
+        let limit = if events {
+            usize::MAX
+        } else {
+            adapter
+                .keyframes
+                .keys()
+                .max()
+                .map_or(0, |last| last.saturating_add(1))
+        };
+        let pieces = prepared.map_segments(budget, |segment| {
+            let Some(start) = segment.start_offset().or(prepared.index().stream_start()) else {
+                return Ok(Vec::new());
+            };
+            let end = cuts.partition_point(|&offset| offset <= start);
+            let end = cuts.get(end).copied().unwrap_or(usize::MAX).min(limit);
+            if end <= start {
+                return Ok(Vec::new());
+            }
+            self.metadata_offsets(start, end, events, chat)
+        });
+        let mut offsets = Vec::new();
+        for piece in pieces {
+            offsets.extend(piece?);
+        }
+        session.inspect_commands(&offsets)
+    }
+
+    fn metadata_offsets(
+        &self,
+        start: usize,
+        end: usize,
+        events: bool,
+        chat: bool,
+    ) -> Result<Vec<usize>> {
+        use super::{CDemoPacket, ge, svc};
+        use pbdems2::{demo::command, packet::PacketMessageIter};
+        use prost::Message;
+        let parser = DemoParser::new(self.data())?;
+        let mut buf = Vec::new();
+        let mut offsets = Vec::new();
+        for frame in parser.demo().commands_from(start)? {
+            let frame = frame?;
+            if frame.offset() >= end {
+                break;
+            }
+            match frame.header().cmd {
+                command::STOP => break,
+                command::FULL_PACKET => offsets.push(frame.offset()),
+                command::PACKET | command::SIGNON_PACKET => {
+                    frame.decode_body(&mut buf)?;
+                    let packet = CDemoPacket::decode(&buf[..])?;
+                    for message in
+                        PacketMessageIter::new(packet.data.as_deref().unwrap_or_default())
+                    {
+                        let kind = message?.message_type();
+                        if matches!(
+                            kind,
+                            svc::CREATE_STRING_TABLE | svc::UPDATE_STRING_TABLE | svc::SERVER_INFO
+                        ) || (events
+                            && matches!(
+                                kind,
+                                ge::SOURCE1_LEGACY_GAME_EVENT_LIST | ge::SOURCE1_LEGACY_GAME_EVENT
+                            ))
+                            || (chat
+                                && (kind == svc::USER_MESSAGE
+                                    || crate::datasets::is_chat_message(kind)))
+                        {
+                            offsets.push(frame.offset());
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(offsets)
+    }
+
+    /// Within a worker range, skip intervals without samples and stop after
+    /// the last requested tick in each one. Split only at prepared starts,
+    /// so sparse queries never trigger a metadata scan per tick.
+    pub(crate) fn snapshot_ranges(
+        &self,
+        (start, end): Segment,
+        requested: impl Fn(i32) -> bool,
+    ) -> Result<Vec<Segment>> {
+        let index = self.prepared()?.index();
+        let packets = index.full_packets();
+        let ticks = index.distinct_ticks();
+        let first = start.map_or(0, |o| {
+            packets.partition_point(|p| p.offset() <= o + HEADER_SIZE)
+        });
+        let mut from = if first == 0 {
+            0
+        } else {
+            ticks.partition_point(|&t| t < packets[first - 1].tick())
+        };
+        let mut offset = start;
+        let mut ranges = Vec::new();
+        let mut finish = |until: i32, next| {
+            let to = if until == i32::MAX {
+                ticks.len()
+            } else {
+                ticks.partition_point(|&t| t < until)
+            };
+            if let Some(&last) = ticks[from..to].iter().rev().find(|&&t| requested(t)) {
+                ranges.push((offset, last.saturating_add(1)));
+            }
+            from = to;
+            offset = next;
+        };
+        for packet in &packets[first..] {
+            if packet.tick() >= end {
+                break;
+            }
+            if self
+                .snapshot_keyframes
+                .get()
+                .is_some_and(|keys| keys.contains_key(&packet.offset()))
+            {
+                finish(packet.tick(), Some(packet.offset() - HEADER_SIZE));
+            }
+        }
+        finish(end, None);
+        Ok(ranges)
+    }
+
+    /// Dense strides rarely leave an empty interval. Avoid the extra planning
+    /// and keyframe restarts for those requests.
+    pub(crate) fn sparse_snapshots(
+        &self,
+        start: i32,
+        end: i32,
+        count: Option<usize>,
+    ) -> Result<bool> {
+        let index = self.prepared()?.index();
+        let ticks = index.distinct_ticks();
+        Ok(ticks.first().is_some_and(|&t| start > t)
+            || ticks.last().is_some_and(|&t| end < t)
+            || count.is_some_and(|n| n <= (index.full_packets().len() + 1) * 4))
+    }
+
+    fn restore_keyframe(
+        &self,
+        session: &mut PlaybackSession<'_, '_, Cs2Adapter>,
+        offset: usize,
+        prefetch: bool,
+    ) -> Result<()> {
+        if let Some(Some((tables, interval))) = self
+            .snapshot_keyframes
+            .get()
+            .and_then(|cache| cache.get(&offset))
+        {
+            session.restore_keyframe_metadata(tables.clone(), *interval)?;
+        } else if prefetch {
+            // Direct segment calls, changed worker budgets and schema changes
+            // retain the original metadata replay from signon.
+            let plan = self.prepared()?.segment_plan(segment_budget());
+            session
+                .restore_cached_keyframe(offset, plan.iter().filter_map(|s| s.start_offset()))?;
+        } else {
+            session.restore_cached_keyframe(offset, [])?;
+        }
+        Ok(())
+    }
+
     /// Parse the demo to a specific tick, restoring the nearest full packet.
     pub fn parse_to_tick(&self, target_tick: i32) -> Result<Context> {
-        self.session()?.parse_to_tick(target_tick)
+        let mut session = self.session()?;
+        if let Some(packet) = self
+            .prepared()?
+            .index()
+            .full_packet_at_or_before(target_tick)
+        {
+            self.restore_keyframe(&mut session, packet.offset(), false)?;
+        }
+        session.parse_to_tick(target_tick)
     }
 
     /// Parse the entire demo, calling a callback once per completed tick.
@@ -107,25 +369,6 @@ impl Parser {
         Ok(())
     }
 
-    /// Collect one class in tick order, skipping other updates by their wire lengths.
-    pub(crate) fn collect_class<T: Default>(
-        &self,
-        class: &str,
-        observe: impl Fn(&mut T, &Context),
-    ) -> Result<T> {
-        let classes = HashSet::from([class]);
-        let collect = |use_update_lengths| -> Result<T> {
-            let mut session = self.session()?;
-            session.adapter_mut().use_update_lengths = use_update_lengths;
-            let mut state = T::default();
-            session.run_to_end_filtered(&classes, |ctx| observe(&mut state, ctx))?;
-            Ok(state)
-        };
-        // Missing lengths are handled per packet. If a length table is malformed,
-        // retry from signon with a fresh collector and the ordinary field decoder.
-        collect(true).or_else(|_| collect(false))
-    }
-
     /// Parse entities and game events in one filtered pass.
     pub fn run_to_end_with_events_filtered<F>(
         &self,
@@ -139,6 +382,35 @@ impl Parser {
         session.adapter_mut().enable_events();
         session.run_to_end_filtered_with_adapter(class_filter, |state, adapter| {
             on_tick(state, adapter.tick_events());
+            adapter.clear_tick_events();
+        })?;
+        Ok(())
+    }
+
+    /// Chat can include messages before entity playback begins.
+    pub(crate) fn signon_events(&self) -> Result<Vec<GameEvent>> {
+        self.decode_events(None, self.prepared()?.index().stream_start())
+    }
+
+    /// Run the requested collectors together after signon.
+    pub(crate) fn run_dataset_pass(
+        &self,
+        classes: &HashSet<&str>,
+        event_names: &HashSet<&str>,
+        chat: bool,
+        properties: Option<&PropertyFilter>,
+        mut on_tick: impl FnMut(&Context, &[GameEvent]),
+    ) -> Result<()> {
+        let mut session = self.session_with_properties(properties)?;
+        session.adapter_mut().use_update_lengths = properties.is_some();
+        session.adapter_mut().collect_chat = chat;
+        if !event_names.is_empty() {
+            session
+                .adapter_mut()
+                .enable_legacy_events(event_names.iter().copied(), false);
+        }
+        session.run_to_end_filtered_with_adapter(classes, |ctx, adapter| {
+            on_tick(ctx, adapter.tick_events());
             adapter.clear_tick_events();
         })?;
         Ok(())
@@ -161,14 +433,10 @@ impl Parser {
         self.run_legacy_event_segment(class_filter, event_names, None, None, &mut on_tick)
     }
 
-    /// Resolve a fixed property plan, retaining full decoding for schema changes.
-    pub(crate) fn property_filter(
-        &self,
-        classes: Vec<(&str, Vec<String>)>,
-    ) -> Result<Option<PropertyFilter>> {
+    fn property_filter(&self, classes: Vec<(&str, Vec<String>)>) -> Result<Option<PropertyFilter>> {
         let prepared = self.prepared()?;
         Ok((!prepared.index().has_schema_changes())
-            .then(|| PropertyFilter::new(prepared.initial_state().serializers(), classes)))
+            .then(|| PropertyFilter::for_query(prepared.initial_state().serializers(), classes)))
     }
 
     /// Compile the fields needed by a tick query. Recordings with a later
@@ -177,31 +445,7 @@ impl Parser {
         &self,
         classes: Vec<(&str, Vec<String>)>,
     ) -> Result<Option<PropertyFilter>> {
-        let prepared = self.prepared()?;
-        Ok((!prepared.index().has_schema_changes())
-            .then(|| PropertyFilter::for_query(prepared.initial_state().serializers(), classes)))
-    }
-
-    /// Record metadata and combat events in source order while skipping entity payloads.
-    pub(crate) fn combat_bootstrap(&self) -> Result<&CombatBootstrap> {
-        self.combat_bootstrap.get_or_try_init(|| {
-            let mut session = self.session()?;
-            session.adapter_mut().metadata_only = true;
-            session
-                .adapter_mut()
-                .enable_legacy_events(EventDatasetSelection::ALL.legacy_event_names(), false);
-            let mut bootstrap = CombatBootstrap {
-                updates: Vec::new(),
-                events: Vec::new(),
-                class_schema_changed: false,
-            };
-            session.run_to_end_filtered_with_adapter(&HashSet::new(), |_, adapter| {
-                bootstrap.updates.append(&mut adapter.metadata_updates);
-                bootstrap.events.append(&mut adapter.tick_events);
-                bootstrap.class_schema_changed |= adapter.class_schema_changed;
-            })?;
-            Ok(bootstrap)
-        })
+        self.property_filter(classes)
     }
 
     /// Decode entities in a segment and join authoritative events by completed tick.
@@ -212,46 +456,42 @@ impl Parser {
         event_names: &HashSet<&str>,
         properties: Option<&PropertyFilter>,
         segment: Option<Segment>,
-        mut on_tick: F,
+        on_tick: F,
     ) -> Result<()>
     where
         F: FnMut(&Context, &[GameEvent]),
     {
-        let mut session = self.session_with_properties(properties)?;
-        let Some((start, end_tick)) = segment else {
-            session
-                .adapter_mut()
-                .enable_legacy_events(event_names.iter().copied(), false);
-            session.run_to_end_filtered_with_adapter(class_filter, |state, adapter| {
-                on_tick(state, adapter.tick_events());
-                adapter.clear_tick_events();
-            })?;
-            return Ok(());
-        };
-        let bootstrap = self.combat_bootstrap()?;
-        if let Some(start) = start {
-            let end = bootstrap
-                .updates
-                .partition_point(|update| update.offset < start + HEADER_SIZE);
-            session
-                .adapter_mut()
-                .seed_metadata(&bootstrap.updates[..end]);
+        if let Some(range) = segment {
+            self.decode_event_range(
+                range,
+                class_filter,
+                properties,
+                self.combat_bootstrap()?,
+                on_tick,
+            )
+        } else {
+            self.run_dataset_pass(class_filter, event_names, false, properties, on_tick)
         }
-        let mut cursor = None;
-        session.decode_segment(
-            start.map(|offset| offset + HEADER_SIZE),
-            end_tick,
-            class_filter,
-            |state| {
-                let events = &bootstrap.events;
-                let begin = *cursor
-                    .get_or_insert_with(|| events.partition_point(|e| e.tick < state.tick()));
-                let end = begin + events[begin..].partition_point(|e| e.tick == state.tick());
-                on_tick(state, &events[begin..end]);
-                cursor = Some(end);
-            },
-        )?;
-        Ok(())
+    }
+
+    /// Join by completed tick, including messages before a full packet on its tick.
+    pub(crate) fn decode_event_range(
+        &self,
+        (start, end): Segment,
+        classes: &HashSet<&str>,
+        properties: Option<&PropertyFilter>,
+        mut events: &[GameEvent],
+        mut observe: impl FnMut(&Context, &[GameEvent]),
+    ) -> Result<()> {
+        self.decode_segment_with_properties(start, end, classes, properties, |ctx| {
+            let tick = ctx.tick();
+            if events.first().is_some_and(|e| e.tick < tick) {
+                events = &events[events.partition_point(|e| e.tick < tick)..];
+            }
+            let count = events.iter().take_while(|e| e.tick == tick).count();
+            observe(ctx, &events[..count]);
+            events = &events[count..];
+        })
     }
 
     /// Byte offsets relative to the post-header stream and ticks of full packets.
@@ -270,7 +510,7 @@ impl Parser {
         Ok(self.prepared()?.index().distinct_ticks().to_vec())
     }
 
-    /// Decode one full-packet-bounded segment for parallel consumers.
+    /// Decode one segment with the string tables and tick interval preceding its full packet.
     pub fn decode_segment<F>(
         &self,
         start: Option<usize>,
@@ -298,12 +538,20 @@ impl Parser {
     {
         let mut session = self.session_with_properties(properties)?;
         session.adapter_mut().use_update_lengths = properties.is_some();
-        session.decode_segment(
-            start.map(|offset| offset + HEADER_SIZE),
-            end_tick,
-            class_filter,
-            on_tick,
-        )?;
+        let start = start
+            .map(|offset| {
+                offset
+                    .checked_add(HEADER_SIZE)
+                    .ok_or_else(|| crate::error::Error::Parse {
+                        context: "keyframe offset exceeds demo address space".into(),
+                    })
+            })
+            .transpose()?;
+        if let Some(offset) = start {
+            self.restore_keyframe(&mut session, offset, true)?;
+            session.adapter_mut().local_class_names = true;
+        }
+        session.decode_segment(start, end_tick, class_filter, on_tick)?;
         Ok(())
     }
 
@@ -318,24 +566,7 @@ impl Parser {
         properties: &PropertyFilter,
         on_tick: impl FnMut(&Context),
     ) -> Result<()> {
-        let mut session = self.session_with_properties(Some(properties))?;
-        let start = start
-            .map(|offset| {
-                offset
-                    .checked_add(HEADER_SIZE)
-                    .ok_or_else(|| crate::error::Error::Parse {
-                        context: "keyframe offset exceeds demo address space".into(),
-                    })
-            })
-            .transpose()?;
-        if let Some(offset) = start {
-            let plan = self.prepared()?.segment_plan(segment_budget());
-            session
-                .restore_cached_keyframe(offset, plan.iter().filter_map(|s| s.start_offset()))?;
-        }
-        session.adapter_mut().use_update_lengths = true;
-        session.decode_segment(start, end, classes, on_tick)?;
-        Ok(())
+        self.decode_segment_with_properties(start, end, classes, Some(properties), on_tick)
     }
 
     /// Collect projected rows with one overlapping tick per boundary. Workers
@@ -688,6 +919,31 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(parts.len(), 4);
+    }
+
+    #[test]
+    fn snapshot_segment_inherits_the_baseline_missing_from_its_full_packet() {
+        let parser = fixture(false);
+        let start = parser.full_packet_offsets().unwrap()[1].0;
+        let mut baseline = None;
+        parser
+            .decode_segment(Some(start), 30, &HashSet::new(), |state| {
+                baseline = state
+                    .string_tables()
+                    .instance_baseline(12)
+                    .map(<[u8]>::to_vec);
+            })
+            .unwrap();
+        assert_eq!(baseline, Some(vec![171]));
+    }
+
+    #[test]
+    fn snapshot_seek_inherits_the_baseline_missing_from_its_full_packet() {
+        let state = fixture(false).parse_to_tick(20).unwrap();
+        assert_eq!(
+            state.string_tables().instance_baseline(12),
+            Some(&[171][..])
+        );
     }
 
     #[test]

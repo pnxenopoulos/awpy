@@ -30,7 +30,8 @@ use rustc_hash::FxHashMap;
 use snapshot_columns::SnapshotColumns;
 
 use awpy::datasets::{
-    EventDatasetSelection, EventDatasets, PlayerStatsInputs, ProjectileSelection, Projectiles,
+    DatasetSelection, EventDatasetSelection, EventDatasets, MatchEconomy, PlayerStatsInputs,
+    ProjectileSelection, Projectiles,
 };
 use awpy::geometry::VisibilityMesh;
 use awpy::lazy::LazyCache;
@@ -38,7 +39,7 @@ use awpy::map_control::{
     Observer, Occluder, Params as McParams, Team, raycast_control, reachability_control,
     vision_control,
 };
-use awpy::nav::{Nav, PathWeight};
+use awpy::nav::{IndexedNav, Nav, PathWeight};
 use awpy::{
     Blind, BombEvent, ChatMessage, Context, Damage, Entity, EntityContainer, EntityId, FieldValue,
     Fire, GameEvent, Grenade, ItemEvent, Kill, Parser, Player, PlayerStats, Round, RoundEconomy,
@@ -84,23 +85,29 @@ impl TicksArg {
 /// Player classes surfaced by [`Demo::ticks`] when `players_only=True`.
 const PLAYER_CLASSES: [&str; 2] = ["CCSPlayerPawn", "CCSPlayerController"];
 
-/// Keep public dataset order, getter dispatch, and grouped decode requests together.
+#[derive(Clone, Copy, Default)]
+struct LoadRequest {
+    tables: DatasetSelection,
+    stats: bool,
+    kill_assists: bool,
+}
+
+/// Keep public dataset order, getter dispatch, and decode requests together.
 macro_rules! datasets {
-    ($events:ident, $projectiles:ident; $($name:ident $(: $group:ident)?),+ $(,)?) => {
+    ($($name:ident $( : $($group:ident).+ )?),+ $(,)?) => {
         const VALID_DATASETS: &[&str] = &[$(stringify!($name)),+];
 
-        fn dataset_selections(names: &[String]) -> PyResult<(EventDatasetSelection, ProjectileSelection)> {
-            let mut $events = EventDatasetSelection::default();
-            let mut $projectiles = ProjectileSelection::default();
+        fn dataset_selection(names: &[String]) -> PyResult<LoadRequest> {
+            let mut request = LoadRequest::default();
             for name in names {
                 match name.as_str() {
-                    $(stringify!($name) => { $($group.$name = true;)? },)+
+                    $(stringify!($name) => request.$($($group.)+)?$name = true,)+
                     _ => return Err(PyValueError::new_err(format!(
                         "unknown dataset {name:?}; valid datasets: {VALID_DATASETS:?}"
                     ))),
                 }
             }
-            Ok(($events, $projectiles))
+            Ok(request)
         }
 
         impl Demo {
@@ -116,10 +123,10 @@ macro_rules! datasets {
 }
 
 datasets! {
-    events, projectiles;
-    rounds, kills: events, damages: events, bomb: events,
-    grenades: projectiles, fires: projectiles, smokes: projectiles,
-    shots: events, kill_assists, stats, players, round_economy, chat, blinds: events, item_events,
+    rounds: tables, kills: tables.events, damages: tables.events, bomb: tables.events,
+    grenades: tables.projectiles, fires: tables.projectiles, smokes: tables.projectiles,
+    shots: tables.events, kill_assists, stats, players: tables, round_economy: tables,
+    chat: tables, blinds: tables.events, item_events: tables,
 }
 
 /// Build a `DataFrame` from columns, inferring the row count from the first
@@ -149,18 +156,24 @@ macro_rules! dataset_cache {
         }
 
         impl $cache {
+            fn missing(&self, requested: $selection) -> $selection {
+                $selection {
+                    $($field: requested.$field && self.$field.get().is_none(),)+
+                }
+            }
+
+            fn store(&self, missing: $selection, rows: $datasets) {
+                $(if missing.$field {
+                    let _ = self.$field.set(rows.$field);
+                })+
+            }
+
             fn ensure(&self, parser: &Parser, requested: $selection) -> awpy::Result<()> {
                 let _guard = self.init.lock().unwrap_or_else(PoisonError::into_inner);
-                let missing = $selection {
-                    $($field: requested.$field && self.$field.get().is_none(),)+
-                };
-                if missing == $selection::default() {
-                    return Ok(());
+                let missing = self.missing(requested);
+                if missing != $selection::default() {
+                    self.store(missing,parser.$parse(missing)?);
                 }
-                let $datasets { $($field,)+ } = parser.$parse(missing)?;
-                $(if missing.$field {
-                    let _ = self.$field.set($field);
-                })+
                 Ok(())
             }
         }
@@ -254,6 +267,8 @@ struct Demo {
     parts: Vec<Py<Demo>>,
     events_cache: OnceLock<Py<Events>>,
     frames_cache: Mutex<HashMap<&'static str, Py<PyAny>>>,
+    // Only an explicit load request retains a sampled frame. Bound it to one stride.
+    sampled: Mutex<Option<(i32, DataFrame)>>,
 }
 
 struct Recording {
@@ -382,43 +397,23 @@ impl Demo {
     }
 
     #[doc = stub_doc!("Demo.load")]
-    #[pyo3(signature = (*datasets))]
-    fn load(&self, py: Python<'_>, datasets: Vec<String>) -> PyResult<()> {
-        let (event_selection, projectile_selection) = dataset_selections(&datasets)?;
-
-        if !self.parts.is_empty() {
-            let native: Vec<_> = datasets
-                .iter()
-                .filter(|name| *name != "round_economy")
-                .cloned()
-                .collect();
-            for part in &self.parts {
-                part.borrow(py).load(py, native.clone())?;
-            }
-            for name in datasets {
-                self.dataset(py, &name)?;
-            }
-            return Ok(());
+    #[pyo3(signature = (*datasets, snapshot_every=None))]
+    fn load(
+        &self,
+        py: Python<'_>,
+        datasets: Vec<String>,
+        snapshot_every: Option<i32>,
+    ) -> PyResult<()> {
+        let mut request = dataset_selection(&datasets)?;
+        if snapshot_every.is_some_and(|step| step < 1) {
+            return Err(PyValueError::new_err("snapshot_every must be >= 1 tick"));
         }
-
-        let wants_stats = datasets.iter().any(|name| name == "stats");
-        // A fresh stats pass can fully enrich requested bomb/shot rows while it
-        // is already tracking combat, rounds, and players.
-        if wants_stats
-            && self.recording.event_datasets_cache.stats_parts().is_none()
-            && self.recording.player_stats_inputs_cache.get().is_none()
-        {
-            let extras = EventDatasetSelection {
-                bomb: event_selection.bomb,
-                shots: event_selection.shots,
-                ..Default::default()
-            };
-            let _ = self.parsed_player_stats_inputs_selected(py, extras)?;
+        request.tables.snapshot_every = snapshot_every;
+        if self.parts.is_empty() {
+            self.prepare_load(py, request, None)?;
+        } else {
+            self.prepare_parts(py, request)?;
         }
-
-        self.ensure_event_datasets(py, event_selection)?;
-        self.ensure_projectiles(py, projectile_selection)?;
-
         for name in datasets {
             self.dataset(py, &name)?;
         }
@@ -752,43 +747,28 @@ impl Demo {
     #[doc = stub_doc!("Demo.stats")]
     #[getter]
     fn stats(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if let Some((kills, damages, blinds, shots)) =
-            self.recording.event_datasets_cache.stats_parts()
-        {
-            let rounds = self.parsed_rounds(py)?;
-            return self.cached_frame(py, "stats", move || {
-                let stats = self
-                    .recording
-                    .parser
-                    .player_stats_from_parts(kills, damages, blinds, shots, rounds, true);
-                Rows::frame(&stats).map_err(polars_err)
-            });
-        }
-
-        let inputs = self.parsed_player_stats_inputs(py)?;
-        self.cached_frame(py, "stats", move || {
-            let stats = self.recording.parser.player_stats_from(
-                inputs.event_datasets(),
-                inputs.rounds(),
-                true,
-            );
-            Rows::frame(&stats).map_err(polars_err)
-        })
+        self.player_stats(py, false)
     }
 
     #[doc = stub_doc!("Demo.player_stats")]
     #[pyo3(signature = (include_knife_rounds=false))]
     #[pyo3(text_signature = "($self, include_knife_rounds=False)")]
     fn player_stats(&self, py: Python<'_>, include_knife_rounds: bool) -> PyResult<Py<PyAny>> {
-        if !include_knife_rounds {
-            return self.stats(py);
-        }
-        let inputs = self.parsed_player_stats_inputs(py)?;
-        self.cached_frame(py, "stats_with_knife_rounds", move || {
-            let stats = self.recording.parser.player_stats_from(
-                inputs.event_datasets(),
-                inputs.rounds(),
-                false,
+        let key = if include_knife_rounds {
+            "stats_with_knife_rounds"
+        } else {
+            "stats"
+        };
+        let (kills, damages, blinds, shots) = self.stats_event_parts(py)?;
+        let rounds = self.parsed_rounds(py)?;
+        self.cached_frame(py, key, move || {
+            let stats = self.recording.parser.player_stats_from_parts(
+                kills,
+                damages,
+                blinds,
+                shots,
+                rounds,
+                !include_knife_rounds,
             );
             Rows::frame(&stats).map_err(polars_err)
         })
@@ -806,6 +786,11 @@ impl Demo {
     #[doc = stub_doc!("Demo.round_economy")]
     #[getter]
     fn round_economy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if !self.parts.is_empty() && !self.has_frame("round_economy") {
+            let mut request = LoadRequest::default();
+            request.tables.round_economy = true;
+            self.prepare_parts(py, request)?;
+        }
         self.cached_frame(py, "round_economy", || {
             let econ = self.recording.parser.round_economy().map_err(to_py_err)?;
             Rows::frame(&econ).map_err(polars_err)
@@ -960,6 +945,19 @@ impl Demo {
             (None, None) => None,
         };
 
+        if let Some(step) = stride
+            && events.is_none()
+            && explicit.is_empty()
+            && !has_window
+            && let Some((cached, frame)) = self
+                .sampled
+                .lock()
+                .expect("snapshot cache poisoned")
+                .as_ref()
+            && *cached == step
+        {
+            return Ok(PyDataFrame(frame.clone()));
+        }
         let has_events = events.is_some();
         let mut tick_set: HashSet<i32> = HashSet::new();
         if let Some(events) = events {
@@ -1040,6 +1038,7 @@ impl Demo {
             parts: Vec::new(),
             events_cache: OnceLock::new(),
             frames_cache: Mutex::new(HashMap::new()),
+            sampled: Mutex::new(None),
         }
     }
 
@@ -1066,11 +1065,16 @@ impl Demo {
                 )));
             }
             let parser = &part.recording.parser;
-            let coverage = py.detach(|| parser.round_coverage()).map_err(to_py_err)?;
+            let (rounds, coverage) = py
+                .detach(|| parser.rounds_with_coverage())
+                .map_err(to_py_err)?;
             previous = Some(
-                validate_rounds(previous, part.parsed_rounds(py)?, coverage)
+                validate_rounds(previous, &rounds, coverage)
                     .map_err(|error| PyValueError::new_err(format!("part {index} {error}")))?,
             );
+            part.recording
+                .rounds_cache
+                .get_or_try_init(|| Ok::<_, PyErr>(rounds))?;
         }
         Ok(())
     }
@@ -1099,19 +1103,41 @@ impl Demo {
         Ok(PyDataFrame(combine_frames(py, frames)?))
     }
 
+    fn stats_event_parts(&self, py: Python<'_>) -> PyResult<StatsEventParts<'_>> {
+        if let Some(parts) = self.recording.event_datasets_cache.stats_parts() {
+            return Ok(parts);
+        }
+        let events = self.parsed_player_stats_inputs(py)?.event_datasets();
+        Ok((
+            &events.kills,
+            &events.damages,
+            &events.blinds,
+            &events.shots,
+        ))
+    }
+
     fn multipart_frame(&self, py: Python<'_>, key: &'static str) -> PyResult<DataFrame> {
         let parts: Vec<_> = self.parts.iter().map(|part| part.borrow(py)).collect();
         if matches!(key, "stats" | "stats_with_knife_rounds") {
             let inputs = parts
                 .iter()
-                .map(|part| Ok((part.parsed_player_stats_inputs(py)?, part.tick_rate())))
+                .map(|part| {
+                    Ok((
+                        part.stats_event_parts(py)?,
+                        part.parsed_rounds(py)?,
+                        part.tick_rate(),
+                    ))
+                })
                 .collect::<PyResult<Vec<_>>>()?;
             return py.detach(|| {
                 let mut total = awpy::stats::PlayerStatsAccumulator::default();
-                for (inputs, rate) in inputs {
-                    total.add_part(
-                        inputs.event_datasets(),
-                        inputs.rounds(),
+                for ((kills, damages, blinds, shots), rounds, rate) in inputs {
+                    total.add_part_from_rows(
+                        kills,
+                        damages,
+                        blinds,
+                        shots,
+                        rounds,
                         rate,
                         key == "stats",
                     );
@@ -1137,80 +1163,37 @@ impl Demo {
             players.sort_by_key(|p| p.steamid.is_none_or(|id| id == 0));
             return Rows::frame(&players).map_err(polars_err);
         }
-        let pistols = if key == "round_economy" {
-            Some(self.pistol_rounds(py)?)
-        } else {
-            None
-        };
         let frames = parts
             .iter()
             .enumerate()
             .map(|(i, part)| {
-                let frame = if let Some(pistols) = &pistols {
-                    let parser = &part.recording.parser;
-                    let rows = py
-                        .detach(|| parser.round_economy_with_pistols(Some(pistols)))
-                        .map_err(to_py_err)?;
-                    Rows::frame(&rows).map_err(polars_err)?
-                } else {
-                    part.dataset(py, key)?.bind(py).extract::<PyDataFrame>()?.0
-                };
+                let frame = part.dataset(py, key)?.bind(py).extract::<PyDataFrame>()?.0;
                 Ok((i, frame))
             })
             .collect::<PyResult<_>>()?;
         combine_frames(py, frames)
     }
 
-    fn pistol_rounds(&self, py: Python<'_>) -> PyResult<HashSet<i32>> {
-        let mut pistols = HashSet::new();
-        let mut previous = HashMap::new();
-        for part in &self.parts {
-            let part = part.borrow(py);
-            let rounds: Vec<_> = part
-                .parsed_rounds(py)?
-                .iter()
-                .filter(|r| !r.is_knife_round)
-                .collect();
-            let ticks = rounds.iter().filter_map(|r| r.freeze_end_tick).collect();
-            let parser = &part.recording.parser;
-            let states = py
-                .detach(|| parser.snapshots_query(None, &ticks, i32::MIN, i32::MAX))
-                .map_err(to_py_err)?;
-            for round in rounds {
-                let current: HashMap<_, _> = states
-                    .iter()
-                    .filter(|s| Some(s.tick) == round.freeze_end_tick)
-                    .filter(|s| matches!(s.side, Some("terrorist" | "counter-terrorist")))
-                    .filter_map(|s| s.steamid.filter(|&id| id != 0).zip(s.side))
-                    .collect();
-                if pistols.is_empty() {
-                    pistols.insert(round.round_num);
-                }
-                let common: Vec<_> = current
-                    .iter()
-                    .filter_map(|(id, side)| previous.get(id).map(|old| side != old))
-                    .collect();
-                if !common.is_empty()
-                    && common.iter().filter(|&&flipped| flipped).count() * 2 > common.len()
-                {
-                    pistols.insert(round.round_num);
-                    return Ok(pistols);
-                }
-                if !current.is_empty() {
-                    previous = current;
-                }
+    /// A part's local pistol rounds must never enter the match-wide frame.
+    fn prepare_parts(&self, py: Python<'_>, mut request: LoadRequest) -> PyResult<()> {
+        request.tables.round_economy &= !self.has_frame("round_economy");
+        let mut economy = request.tables.round_economy.then(MatchEconomy::default);
+        let mut frames = Vec::new();
+        for (i, part) in self.parts.iter().enumerate() {
+            if let Some(frame) = part
+                .borrow(py)
+                .prepare_load(py, request, economy.as_mut())?
+            {
+                frames.push((i, frame));
             }
         }
-        Ok(pistols)
+        if economy.is_some() {
+            self.store_frame(py, "round_economy", combine_frames(py, frames)?)?;
+        }
+        Ok(())
     }
 
-    /// Decode the selected event datasets that are not cached yet. Rows the
-    /// fused stats pass already enriched in full are not decoded again.
-    fn ensure_event_datasets(
-        &self,
-        py: Python<'_>,
-        mut selection: EventDatasetSelection,
-    ) -> PyResult<()> {
+    fn missing_events(&self, mut selection: EventDatasetSelection) -> EventDatasetSelection {
         if let Some(inputs) = self.recording.player_stats_inputs_cache.get() {
             let full = inputs.full_datasets();
             selection.kills &= !full.kills;
@@ -1219,6 +1202,150 @@ impl Demo {
             selection.blinds &= !full.blinds;
             selection.shots &= !full.shots;
         }
+        self.recording.event_datasets_cache.missing(selection)
+    }
+
+    /// Resolve cache hits and dependencies once. Only fully enriched event
+    /// rows can satisfy public dataset requests.
+    fn prepare_load(
+        &self,
+        py: Python<'_>,
+        load: LoadRequest,
+        economy: Option<&mut MatchEconomy>,
+    ) -> PyResult<Option<DataFrame>> {
+        let rec = &self.recording;
+        let mut request = load.tables;
+        let has_inputs = rec.player_stats_inputs_cache.get().is_some();
+        let stats = load.stats && !has_inputs;
+        let assists = load.kill_assists && !has_inputs;
+        request.rounds =
+            (request.rounds || stats || assists) && !has_inputs && rec.rounds_cache.get().is_none();
+        request.players &= !has_inputs && rec.players_cache.get().is_none();
+        request.projectiles = rec.projectiles_cache.missing(request.projectiles);
+        request.snapshot_every = request.snapshot_every.filter(|step| {
+            self.sampled
+                .lock()
+                .expect("snapshot cache poisoned")
+                .as_ref()
+                .is_none_or(|(cached, _)| cached != step)
+        });
+        {
+            let frames = self.frames_cache.lock().expect("dataset cache poisoned");
+            request.chat &= !frames.contains_key("chat");
+            request.item_events &= !frames.contains_key("item_events");
+            request.round_economy &= economy.is_some() || !frames.contains_key("round_economy");
+        }
+
+        // The stats pass only needs shot identities unless full shots were requested.
+        let projectiles = request.projectiles != ProjectileSelection::default();
+        if stats
+            && rec.event_datasets_cache.stats_parts().is_none()
+            && !projectiles
+            && !request.chat
+            && !request.item_events
+            && !request.round_economy
+            && request.snapshot_every.is_none()
+        {
+            self.parsed_player_stats_inputs_selected(py, request.events)?;
+            return Ok(None);
+        }
+        if stats {
+            request.events = request.events.union(EventDatasetSelection::PLAYER_STATS);
+        }
+        if assists {
+            request.events.kills = true;
+            request.events.blinds = true;
+        }
+        request.events = self.missing_events(request.events);
+        let events = request.events != EventDatasetSelection::default();
+        let groups = [
+            events,
+            projectiles,
+            request.players,
+            request.rounds,
+            request.item_events,
+            request.round_economy,
+            request.chat,
+        ]
+        .into_iter()
+        .filter(|&needed| needed)
+        .count();
+        if groups == 0 {
+            if let Some(step) = request.snapshot_every {
+                let frame = self.snapshots(py, None, Some(step), None, None, None, None, None)?;
+                *self.sampled.lock().expect("snapshot cache poisoned") = Some((step, frame.0));
+            }
+            return Ok(None);
+        }
+        if groups == 1 && request.snapshot_every.is_none() && economy.is_none() {
+            // Single table getters load themselves. Only group getters need a
+            // selection here to avoid eagerly decoding their siblings.
+            if events {
+                self.ensure_event_datasets(py, request.events)?;
+            } else if projectiles {
+                self.ensure_projectiles(py, request.projectiles)?;
+            }
+            return Ok(None);
+        }
+        let multipart = economy.is_some();
+        let result = py
+            .detach(|| match economy {
+                Some(match_state) => match_state.collect_part(&rec.parser, request),
+                None => rec.parser.collect_datasets(request),
+            })
+            .map_err(to_py_err)?;
+        rec.event_datasets_cache
+            .store(request.events, result.events);
+        rec.projectiles_cache
+            .store(request.projectiles, result.projectiles);
+        if request.players {
+            rec.players_cache
+                .get_or_try_init(|| Ok::<_, PyErr>(result.players))?;
+        }
+        if request.rounds {
+            rec.rounds_cache
+                .get_or_try_init(|| Ok::<_, PyErr>(result.rounds))?;
+        }
+        if request.item_events {
+            self.cached_frame(py, "item_events", || {
+                Rows::frame(&result.item_events).map_err(polars_err)
+            })?;
+        }
+        if request.chat {
+            self.cached_frame(py, "chat", || Rows::frame(&result.chat).map_err(polars_err))?;
+        }
+        if let Some(step) = request.snapshot_every {
+            let frame = py
+                .detach(|| {
+                    result
+                        .snapshots
+                        .into_iter()
+                        .collect::<SnapshotColumns>()
+                        .into_frame()
+                })
+                .map_err(polars_err)?;
+            *self.sampled.lock().expect("snapshot cache poisoned") = Some((step, frame));
+        }
+        if request.round_economy {
+            let frame = py
+                .detach(|| Rows::frame(&result.round_economy))
+                .map_err(polars_err)?;
+            if multipart {
+                return Ok(Some(frame));
+            }
+            self.store_frame(py, "round_economy", frame)?;
+        }
+        Ok(None)
+    }
+
+    /// Decode the selected event datasets that are not cached yet. Rows the
+    /// fused stats pass already enriched in full are not decoded again.
+    fn ensure_event_datasets(
+        &self,
+        py: Python<'_>,
+        selection: EventDatasetSelection,
+    ) -> PyResult<()> {
+        let selection = self.missing_events(selection);
         py.detach(|| {
             self.recording
                 .event_datasets_cache
@@ -1352,6 +1479,13 @@ impl Demo {
         Ok(PyDataFrame(df))
     }
 
+    fn has_frame(&self, key: &str) -> bool {
+        self.frames_cache
+            .lock()
+            .expect("dataset cache poisoned")
+            .contains_key(key)
+    }
+
     /// Fetch a dataset from the cache, building (and caching) it on a miss.
     fn cached_frame(
         &self,
@@ -1373,6 +1507,15 @@ impl Demo {
         } else {
             self.multipart_frame(py, key)?
         };
+        self.store_frame(py, key, built)
+    }
+
+    fn store_frame(
+        &self,
+        py: Python<'_>,
+        key: &'static str,
+        built: DataFrame,
+    ) -> PyResult<Py<PyAny>> {
         let obj = PyDataFrame(built).into_pyobject(py)?.unbind();
         let mut cache = self.frames_cache.lock().expect("dataset cache poisoned");
         if let Some(existing) = cache.get(key) {
@@ -1837,7 +1980,7 @@ fn visibility_pool(threads: usize) -> PyResult<Option<Arc<rayon::ThreadPool>>> {
     Ok(Some(pool))
 }
 
-/// Copy `(x, y, z)` points for the batch visibility queries: a `float32` or
+/// Copy points for batch visibility and navigation queries from a `float32` or
 /// `float64` buffer of shape `(N, 3)` (or `(3,)` when `single_ok`), else a
 /// sequence read by [`read_point_sequence`].
 fn read_points(obj: &Bound<'_, PyAny>, name: &str, single_ok: bool) -> PyResult<Vec<[f32; 3]>> {
@@ -1908,7 +2051,7 @@ fn parse_path_weight(weight: &str) -> PyResult<PathWeight> {
 #[doc = stub_doc!("NavMesh")]
 #[pyclass]
 struct NavMesh {
-    nav: Nav,
+    nav: IndexedNav,
     #[pyo3(get)]
     path: PathBuf,
 }
@@ -1960,7 +2103,10 @@ impl NavMesh {
             py.detach(|| nav.infer_jumps(&file))
                 .map_err(mesh_to_py_err)?;
         }
-        Ok(Self { nav, path })
+        Ok(Self {
+            nav: nav.into_indexed(),
+            path,
+        })
     }
 
     #[doc = stub_doc!("NavMesh.__repr__")]
@@ -2068,6 +2214,12 @@ impl NavMesh {
     #[pyo3(text_signature = "($self, point)")]
     fn find_area(&self, point: [f32; 3]) -> Option<u32> {
         self.nav.find_area(point)
+    }
+
+    #[doc = stub_doc!("NavMesh.find_areas")]
+    fn find_areas(&self, py: Python<'_>, points: &Bound<'_, PyAny>) -> PyResult<Vec<Option<u32>>> {
+        let points = read_points(points, "points", false)?;
+        Ok(py.detach(|| self.nav.find_areas(&points)))
     }
 
     #[doc = stub_doc!("NavMesh.neighbors")]

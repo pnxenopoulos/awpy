@@ -184,6 +184,7 @@ Use `highlight=` to draw a route or another set of area IDs.
 | `areas` | `polars.DataFrame` | One row per area (see above). |
 | `area(area_id)` | `dict \| None` | Full detail for one area, including `corners` and `connections`. |
 | `find_area(point)` | `int \| None` | Area containing an `(x, y, z)` point. |
+| `find_areas(points)` | `list[int \| None]` | One area ID or `None` for each point, in input order. |
 | `neighbors(area_id)` | `list[int]` | Distinct areas reachable directly. |
 | `jump_connections(area_id)` | `list[JumpConnection]` | Inferred outgoing jumps. |
 | `travel_time(start, end)` | `float \| None` | Estimated seconds on the fastest route. |
@@ -197,22 +198,24 @@ Use `highlight=` to draw a route or another set of area IDs.
 
 ### Assign CS2 kills to Awpy navigation areas
 
+For many positions, pass a sequence of XYZ triples or an `(N, 3)` array of
+`float32` or `float64` values to `find_areas()`. Reuse the same mesh across
+queries. On larger maps a spatial grid narrows the search to nearby polygons.
+Both methods use the same polygon test and select the closest floor by height.
+
+This example keeps kills with known victim coordinates. Points outside the
+mesh produce a null area ID.
+
 ```python
 import polars as pl
 from awpy import Demo, NavMesh
 
 demo = Demo("match.dem")
 nav = NavMesh(demo.header["map_name"])
-
-kills = demo.kills.with_columns(
-    pl.Series(
-        "victim_area",
-        [
-            nav.find_area((r["victim_x"], r["victim_y"], r["victim_z"]))
-            for r in demo.kills.iter_rows(named=True)
-        ],
-    )
-)
+xyz = ["victim_x", "victim_y", "victim_z"]
+kills = demo.kills.drop_nulls(xyz)
+ids = nav.find_areas(kills.select(xyz).rows())
+kills = kills.with_columns(pl.Series("victim_area", ids, dtype=pl.UInt32))
 ```
 
 See {doc}`visibility` for assets and cache management.

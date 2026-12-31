@@ -57,7 +57,10 @@ Unrelated datasets are not all prepared on first access.
 
 `player_stats()` caches both values of `include_knife_rounds`.
 Its default result is also available as `demo.stats`.
-`ticks()` and `snapshots()` run for each call. Keep their results for reuse.
+`ticks()` and ordinary `snapshots()` calls run each time. To reuse samples, call
+`demo.load("kills", "grenades", snapshot_every=64)` and retrieve them with
+`demo.snapshots(every=64)`. Only the last interval requested through `load()`
+is cached. Windows, explicit ticks and event selections run separately.
 
 Create a new `Demo` to read the file without the existing caches.
 
@@ -65,6 +68,9 @@ Create a new `Demo` to read the file without the existing caches.
 
 - Use event frames when you do not need entity state.
 - Use `demo.load("kills", "damages", "shots")` for related datasets.
+- For a full match, `demo.load(*Demo.available_datasets(), snapshot_every=64)`
+  shares work across tables and parallelizes eligible recordings. Lower
+  `AWPY_TICK_SEGMENTS` if you need to limit memory or are parsing several files at once.
 - Select only the properties needed in `ticks(props)`.
 - Use `snapshots()` to limit output ticks.
 - Reuse cached DataFrames.

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::command::{self, CmdHeader, dem, ge, net, svc};
 
-use super::adapter::Cs2Adapter;
+use super::adapter::{Cs2Adapter, Keyframes};
 use super::events::{
     EventDescriptor, decode_direct_user_message, decode_legacy_event, decode_user_message,
 };
@@ -21,7 +21,6 @@ use super::events::{
 mod playback;
 
 pub use playback::Segment;
-pub(crate) use playback::segment_budget;
 
 use awpy_proto::proto::{
     CDemoFileHeader, CDemoFileInfo, CDemoFullPacket, CDemoPacket, CMsgSource1LegacyGameEventList,
@@ -108,7 +107,8 @@ pub struct Parser {
     events_cache: LazyCache<Arc<[GameEvent]>>,
     /// Signon state is expensive to decode but immutable between parse passes.
     prepared_cache: LazyCache<PreparedPlayback<Cs2Adapter>>,
-    combat_bootstrap: LazyCache<playback::CombatBootstrap>,
+    combat_bootstrap: LazyCache<Vec<GameEvent>>,
+    snapshot_keyframes: LazyCache<Keyframes>,
     file_header_cache: LazyCache<CDemoFileHeader>,
     file_info_cache: LazyCache<CDemoFileInfo>,
 }
@@ -120,6 +120,7 @@ impl Parser {
             events_cache: LazyCache::default(),
             prepared_cache: LazyCache::default(),
             combat_bootstrap: LazyCache::default(),
+            snapshot_keyframes: LazyCache::default(),
             file_header_cache: LazyCache::default(),
             file_info_cache: LazyCache::default(),
         }
@@ -298,7 +299,7 @@ impl Parser {
     pub fn events(&self, max_tick: Option<i32>) -> Result<Vec<GameEvent>> {
         match max_tick {
             None => Ok(self.events_ref()?.to_vec()),
-            Some(_) => self.decode_events(max_tick),
+            Some(_) => self.decode_events(max_tick, None),
         }
     }
 
@@ -317,7 +318,7 @@ impl Parser {
 
     fn events_shared_ref(&self) -> Result<&Arc<[GameEvent]>> {
         self.events_cache
-            .get_or_try_init(|| self.decode_events(None).map(Arc::from))
+            .get_or_try_init(|| self.decode_events(None, None).map(Arc::from))
     }
 
     /// Decode and cache the event stream now, if it isn't already, so
@@ -326,7 +327,11 @@ impl Parser {
         self.events_ref().map(drop)
     }
 
-    fn decode_events(&self, max_tick: Option<i32>) -> Result<Vec<GameEvent>> {
+    fn decode_events(
+        &self,
+        max_tick: Option<i32>,
+        end_offset: Option<usize>,
+    ) -> Result<Vec<GameEvent>> {
         let mut events = Vec::new();
         let mut descriptors: HashMap<i32, EventDescriptor> = HashMap::new();
         let wanted = |msg_type| {
@@ -337,7 +342,7 @@ impl Parser {
                     | svc::USER_MESSAGE
             ) || command::is_user_message_type(msg_type)
         };
-        self.for_each_message(max_tick, wanted, |tick, msg_type, data| {
+        self.for_each_message(max_tick, end_offset, wanted, |tick, msg_type, data| {
             match msg_type {
                 ge::SOURCE1_LEGACY_GAME_EVENT_LIST => {
                     let list = CMsgSource1LegacyGameEventList::decode(data)?;
@@ -369,7 +374,7 @@ impl Parser {
     pub fn convars(&self) -> Result<Vec<(String, String)>> {
         let mut convars = Vec::new();
         let wanted = |msg_type| msg_type == net::SET_CON_VAR;
-        self.for_each_message(None, wanted, |_, _, data| {
+        self.for_each_message(None, None, wanted, |_, _, data| {
             let cvars = CnetMsgSetConVar::decode(data)?.convars.into_iter();
             convars.extend(cvars.flat_map(|list| list.cvars).map(|cvar| {
                 (
@@ -387,6 +392,7 @@ impl Parser {
     fn for_each_message(
         &self,
         max_tick: Option<i32>,
+        end_offset: Option<usize>,
         wanted: impl Fn(u32) -> bool,
         mut f: impl FnMut(i32, u32, &[u8]) -> Result<()>,
     ) -> Result<()> {
@@ -394,7 +400,9 @@ impl Parser {
         let mut reader = ByteReader::new(&self.data()[HEADER_SIZE..]);
         let mut body = Vec::with_capacity(BUF_SIZE);
         let mut message = Vec::with_capacity(PACKET_BUF_CAPACITY);
-        while reader.remaining() > 0 {
+        while reader.remaining() > 0
+            && end_offset.is_none_or(|end| reader.position() + HEADER_SIZE < end)
+        {
             let header = Self::read_cmd_header(&mut reader)?;
             if header.cmd == dem::STOP || max_tick.is_some_and(|max| header.tick > max) {
                 break;

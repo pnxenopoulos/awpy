@@ -1,5 +1,35 @@
 # Changelog
 
+## 3.8.0
+
+- Update to pbdems2 0.4.5 to reuse decoded field paths and skip groups of
+  unrequested integer array elements during replay.
+- `Demo.load()` and Rust's `Parser::collect_datasets` now share entity updates
+  across tables and decode eligible keyframe segments in parallel. Awpy merges
+  results in match order to preserve trades, purchases, projectile paths and
+  effect durations. Set `AWPY_TICK_SEGMENTS=1` for continuous playback.
+- Pass `snapshot_every=64` to `Demo.load()` to include player samples across
+  the match and retrieve them with `demo.snapshots(every=64)`.
+- Roster, projectile and item-event queries decode fewer fields. Item tracking
+  reuses inventory buffers and resolves player details when the loadout changes.
+- Standalone and batch queries share the same combat and round collectors.
+  Awpy applies freeze and score changes in match order, including round restores.
+  Economy queries retain only the player fields needed to classify buys.
+- Opening a multipart demo now validates each recording and caches its rounds
+  in one pass. Match-wide pistol detection reuses the economy samples from
+  each recording.
+- Combat and snapshot queries locate metadata updates concurrently and replay
+  them in file order. Short windows and sparse tick lists skip intervals
+  without samples and stop after the last requested tick in each interval.
+- Bulk loads track pawn, projectile and game-rule slots as entities change.
+- `NavMesh.find_area()` uses a spatial index on larger meshes. The new
+  `NavMesh.find_areas(points)` accepts batches of XYZ positions. Rust callers
+  can use `Nav::indexed()` or `Nav::into_indexed()`.
+- Fixed weapon names in `Demo.snapshots()` when a keyframe omits an earlier
+  weapon baseline. Parallel queries and direct tick lookups could report
+  `mp7` for an MP5-SD or `m4a1` for an M4A1-S in the loadout and inventory.
+  [#552](https://github.com/pnxenopoulos/awpy/issues/552)
+
 ## 3.7.0
 
 - Win probability predictions, WPA and round plots now default to `catboost-round-win/v3.0.0`.
