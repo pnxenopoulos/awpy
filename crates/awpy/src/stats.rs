@@ -159,16 +159,40 @@ impl PlayerStatsAccumulator {
         tickrate: f32,
         exclude_knife_rounds: bool,
     ) {
+        self.add_part_from_rows(
+            &events.kills,
+            &events.damages,
+            &events.blinds,
+            &events.shots,
+            rounds,
+            tickrate,
+            exclude_knife_rounds,
+        );
+    }
+
+    /// Add a recording from separately cached event rows, with the same
+    /// completed-round boundary and ordering requirements as [`Self::add_part`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_part_from_rows(
+        &mut self,
+        kills: &[Kill],
+        damages: &[Damage],
+        blinds: &[Blind],
+        shots: &[Shot],
+        rounds: &[Round],
+        tickrate: f32,
+        exclude_knife_rounds: bool,
+    ) {
         let Some(last) = rounds.last() else {
             return;
         };
         let end = last.official_end_tick.unwrap_or(last.end_tick);
         let tickrate = valid_tickrate(tickrate);
         let other = collect_stats(
-            completed_rows(&events.kills, end, |row| row.tick),
-            completed_rows(&events.damages, end, |row| row.tick),
-            completed_rows(&events.blinds, end, |row| row.tick),
-            completed_rows(&events.shots, end, |row| row.tick),
+            completed_rows(kills, end, |row| row.tick),
+            completed_rows(damages, end, |row| row.tick),
+            completed_rows(blinds, end, |row| row.tick),
+            completed_rows(shots, end, |row| row.tick),
             rounds,
             trade_ticks(tickrate),
             exclude_knife_rounds,

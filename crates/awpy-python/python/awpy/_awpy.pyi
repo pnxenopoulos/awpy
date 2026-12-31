@@ -13,7 +13,7 @@ import polars as pl
 Point = tuple[float, float, float]
 #: Short names of the primary and secondary firearms.
 WEAPONS: tuple[str, ...]
-# Points for the batch visibility queries: an ``(N, 3)`` array (NumPy or any
+# Points for batch visibility and navigation queries, an ``(N, 3)`` array (NumPy or any
 # other buffer of float32/float64 values) or a sequence of points.
 Points = Sequence[Point] | Any
 
@@ -187,18 +187,22 @@ class Demo:
             Supported dataset names as strings.
         """
 
-    def load(self, *datasets: str) -> None:
+    def load(self, *datasets: str, snapshot_every: int | None = None) -> None:
         """Decode and cache selected Awpy datasets.
 
         Args:
             *datasets: Dataset names from ``available_datasets()``.
+            snapshot_every: Also cache player snapshots at this positive tick interval.
 
         Raises:
-            ValueError: If any name is unknown, before decoding starts.
+            ValueError: If a dataset is unknown or the interval is less than one.
 
         Notes:
-            Compatible combat and projectile requests share passes. Stats reuse combat, round, and
-            roster inputs. Already cached datasets are skipped.
+            Mixed requests share entity decoding and skip cached datasets. Eligible demos
+            decode in parallel and merge in match order. Set ``AWPY_TICK_SEGMENTS=1``
+            to use continuous playback. Retrieve the
+            latest sampled frame with ``snapshots(every=snapshot_every)``. Other intervals
+            and queries with a tick window, events or explicit ticks are evaluated separately.
         """
 
     @property
@@ -829,6 +833,17 @@ class NavMesh:
         Returns:
             The area ID, or ``None`` if no area covers the point. Overlapping floors use the area
             height nearest the point Z.
+        """
+
+    def find_areas(self, points: Points) -> list[int | None]:
+        """Look up a batch of world points using the spatial index.
+
+        Args:
+            points: A sequence of XYZ triples or an (N, 3) float32 or float64 array.
+
+        Returns:
+            One area ID per point in input order, with None for points outside the mesh.
+            Overlapping floors use the same height rule as find_area.
         """
 
     def neighbors(self, area_id: int) -> list[int]:

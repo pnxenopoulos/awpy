@@ -76,9 +76,9 @@ pub mod weapons;
 
 // Re-export commonly used types at the crate root for convenience
 pub use datasets::{
-    Blind, BombEvent, ChatMessage, Damage, EVENT_PLAYER_ROLES, EventDatasetSelection, EventPlayer,
-    Fire, Grenade, ItemEvent, Kill, Player, PlayerEvent, PlayerState, ProjectileSelection, Round,
-    RoundEconomy, Shot, Smoke,
+    Blind, BombEvent, ChatMessage, Damage, DatasetSelection, Datasets, EVENT_PLAYER_ROLES,
+    EventDatasetSelection, EventPlayer, Fire, Grenade, ItemEvent, Kill, Player, PlayerEvent,
+    PlayerState, ProjectileSelection, Round, RoundEconomy, Shot, Smoke,
 };
 pub use demo::{
     CmdHeader, Context, GameEvent, MessageInfo, Parser, command_name, decode_event_payload,
@@ -97,7 +97,7 @@ pub use map_control::{
     AreaControl, Control, MapControl, Observer, Occluder, Params as MapControlParams, Team,
     raycast_control, reachability_control, vision_control,
 };
-pub use nav::{Nav, NavArea, PathWeight};
+pub use nav::{IndexedNav, Nav, NavArea, PathWeight};
 pub use pbdems2::PropertyFilter;
 pub use position::{CELL_BITS, CELL_SIZE, WORLD_HALF, cell_to_world};
 pub use round_end_reasons::{all_round_end_reasons, round_end_reason_name};

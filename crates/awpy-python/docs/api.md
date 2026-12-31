@@ -4,10 +4,10 @@
 from awpy import Demo
 
 demo = Demo("match.dem")
-demo.load("kills", "damages", "shots")
+demo.load("kills", "damages", "shots", "stats", snapshot_every=64)
 print(demo.header["map_name"])
 print(demo.stats.select("name", "kills", "deaths", "assists", "adr", "kast"))
-print(demo.snapshots(seconds=1.0))
+print(demo.snapshots(every=64))
 ```
 
 This page uses the installed package docstrings.

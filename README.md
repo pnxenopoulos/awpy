@@ -176,7 +176,16 @@ parser.run_to_end(|ctx| {
 
 ## Select Awpy datasets
 
-Dataset properties return cached DataFrames. Use `demo.load("kills", "damages", "shots")` to collect compatible datasets in one pass. See the [dataset reference](https://awpy.readthedocs.io/en/latest/datasets.html) for columns and selection rules.
+Dataset properties return cached DataFrames. Use `demo.load()` to collect related tables
+in one pass. Awpy decodes independent keyframe segments in parallel and joins
+them in match order. Include `snapshot_every` to cache player snapshots at a fixed interval.
+
+```python
+demo.load("kills", "grenades", "item_events", snapshot_every=64)
+positions = demo.snapshots(every=64)
+```
+
+See the [dataset reference](https://awpy.readthedocs.io/en/latest/datasets.html) for columns and selection rules.
 
 | Dataset | Description |
 |---------|-------------|

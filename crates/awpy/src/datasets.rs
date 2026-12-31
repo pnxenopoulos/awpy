@@ -26,7 +26,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::demo::{Context, GameEvent, Parser, Segment, segment_budget};
+use crate::demo::{Context, GameEvent, Parser};
 use crate::entity::{
     ENTITY_HANDLE_INDEX_MASK, Entity, EntityChangeKind, EntityContainer, EntityId, StringTable,
 };
@@ -39,6 +39,44 @@ use crate::weapons::{
     VARIANT_CLASSES, VARIANT_FIELDS, WeaponResolver, WeaponSlot, damage_weapon_variant,
     grenade_projectile_classes, grenade_type, refine_damage_weapon, variant_name, weapon_classes,
 };
+
+// Resolve optional network fields once per serializer. Mixed groups also carry
+// explicitly computed values such as position keys or inventory slots.
+macro_rules! field_keys {
+    (@paths [] $list:tt) => {};
+    (@paths [$name:ident] $list:tt) => {pub(super) const $name: &[&str] = &$list;};
+    ($(#[$attr:meta])* $name:ident($($arg:ident: $arg_ty:ty),+) {
+        $(paths $paths:ident;)?
+        let $key:ident = $lookup:expr;
+        $($field:ident => $path:literal,)+
+    } $(with { $($(#[$doc:meta])* $extra:ident: $ty:ty = $value:expr,)+ })?) => {
+        $(#[$attr])*
+        struct $name {
+            $($field: Option<u64>,)+
+            $($($(#[$doc])* $extra: $ty,)+)?
+        }
+
+        field_keys!(@paths [$($paths)?] [$($path,)+]);
+        impl $name {
+            fn resolve($($arg: $arg_ty),+) -> Self {
+                let $key = $lookup;
+                Self {
+                    $($field: $key($path),)+
+                    $($($extra: $value,)+)?
+                }
+            }
+        }
+    };
+}
+
+mod batch;
+mod combat;
+mod items;
+mod projectiles;
+
+use batch::EconomyPlayer;
+pub use batch::{DatasetSelection, Datasets, MatchEconomy};
+use combat::CombatTracker;
 
 /// User-id sentinel meaning "no such player" (e.g. no assister).
 const NO_USER_ID: i32 = 65535;
@@ -781,35 +819,11 @@ impl PositionKeys {
     }
 }
 
-// Resolve optional network fields once per serializer. Mixed groups also carry
-// explicitly computed values such as position keys or inventory slots.
-macro_rules! field_keys {
-    ($(#[$attr:meta])* $name:ident($($arg:ident: $arg_ty:ty),+) {
-        let $key:ident = $lookup:expr;
-        $($field:ident => $path:literal,)+
-    } $(with { $($(#[$doc:meta])* $extra:ident: $ty:ty = $value:expr,)+ })?) => {
-        $(#[$attr])*
-        struct $name {
-            $($field: Option<u64>,)+
-            $($($(#[$doc])* $extra: $ty,)+)?
-        }
-
-        impl $name {
-            fn resolve($($arg: $arg_ty),+) -> Self {
-                let $key = $lookup;
-                Self {
-                    $($field: $key($path),)+
-                    $($($extra: $value,)+)?
-                }
-            }
-        }
-    };
-}
-
 field_keys! {
     /// Field keys on the `CCSPlayerPawn` serializer, resolved once.
     #[derive(Default)]
     PawnKeys(ctx: &Context) {
+        paths PAWN_FIELDS;
         let key = class_keys(ctx, PLAYER_PAWN_CLASS);
         team => "m_iTeamNum",
         controller => "m_hController",
@@ -835,6 +849,7 @@ field_keys! {
     /// Field keys on the `CCSPlayerController` serializer, resolved once.
     #[derive(Default)]
     CtrlKeys(ctx: &Context) {
+        paths CTRL_FIELDS;
         let key = class_keys(ctx, PLAYER_CONTROLLER_CLASS);
         steamid => "m_steamID",
         name => "m_iszPlayerName",
@@ -946,6 +961,7 @@ fn fill_loadout(
 field_keys! {
     /// Reload field keys for one weapon class.
     ReloadKeys(serializer: &crate::entity::Serializer) {
+        paths RELOAD_FIELDS;
         let key = |name: &str| serializer.resolve_field_key(name);
         reloading => "m_bInReload",
         stealthy => "m_bStealthy",
@@ -982,6 +998,7 @@ field_keys! {
     /// with `format!` — costs far more than reading them, and a snapshot pass reads
     /// them on every tick.
     SnapshotKeys(ctx: &Context) {
+        paths SNAPSHOT_FIELDS;
         let key = class_keys(ctx, PLAYER_PAWN_CLASS);
         health => "m_iHealth",
         armor => "m_ArmorValue",
@@ -1205,12 +1222,107 @@ fn assign_entity_id(id: Option<EntityId>, index: &mut Option<i32>, serial: &mut 
 field_keys! {
     /// Field keys on the `CCSGameRulesProxy` serializer, resolved once.
     GameRulesKeys(ser: &crate::entity::Serializer) {
+        paths GAMERULES_FIELDS;
         let key = |name: &str| ser.resolve_field_key(name);
         warmup => "m_pGameRules.m_bWarmupPeriod",
         freeze => "m_pGameRules.m_bFreezePeriod",
         total_rounds => "m_pGameRules.m_totalRoundsPlayed",
         win_status => "m_pGameRules.m_iRoundWinStatus",
         win_reason => "m_pGameRules.m_eRoundWinReason",
+    }
+}
+
+/// Slots in entity iteration order. The first callback can inherit signon
+/// entities without a creation record. Afterwards only lifecycle changes
+/// affect membership. Keep dormant slots and check visibility when reading.
+#[derive(Default)]
+struct EntitySlots {
+    initialized: bool,
+    indices: Vec<i32>,
+}
+
+impl EntitySlots {
+    fn matching<'a>(
+        &'a mut self,
+        ctx: &'a Context,
+        wanted: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = &'a Entity> {
+        let entities = ctx.entities();
+        if self.initialized {
+            for change in entities.entity_changes() {
+                if change.kind == EntityChangeKind::Updated || !wanted(&change.class_name) {
+                    continue;
+                }
+                match (change.kind, self.indices.binary_search(&change.index)) {
+                    (EntityChangeKind::Deleted, Ok(i)) => {
+                        self.indices.remove(i);
+                    }
+                    (EntityChangeKind::Created | EntityChangeKind::Reactivated, Err(i)) => {
+                        self.indices.insert(i, change.index)
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.initialized = true;
+            self.indices.extend(
+                entities
+                    .iter()
+                    .filter(|(_, e)| wanted(&e.class_name))
+                    .map(|(i, _)| i),
+            );
+        }
+        self.indices.iter().filter_map(|&i| entities.get(i))
+    }
+}
+
+/// Only changes to these values can affect the round state machine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RuleState {
+    warmup: bool,
+    freeze: bool,
+    total: i32,
+    win_status: i64,
+    reason: i64,
+}
+
+/// First and last evidence of a non-live state. Unknown boundaries stay unknown.
+pub type RoundCoverage = (Option<bool>, Option<bool>);
+
+#[derive(Default)]
+struct RuleReader {
+    coverage: RoundCoverage,
+    slots: EntitySlots,
+    keys: Option<GameRulesKeys>,
+}
+
+impl RuleReader {
+    fn read(&mut self, ctx: &Context) -> Option<RuleState> {
+        let entity = self
+            .slots
+            .matching(ctx, |name| name == GAME_RULES_CLASS)
+            .next()?;
+        let keys = match &self.keys {
+            Some(keys) => keys,
+            None => self.keys.insert(GameRulesKeys::resolve(
+                ctx.serializers().get(GAME_RULES_CLASS)?,
+            )),
+        };
+        let warmup = entity.get_bool(keys.warmup);
+        let freeze = entity.get_bool(keys.freeze);
+        let win_status = entity.get_i64(keys.win_status);
+        if keys.freeze.is_some() && keys.warmup.is_some() && keys.win_status.is_some() {
+            let outside_live = warmup || freeze || win_status != 0;
+            self.coverage.0.get_or_insert(outside_live);
+            self.coverage.1 = Some(outside_live);
+        }
+        Some(RuleState {
+            warmup,
+            freeze,
+            total: i32::try_from(entity.get_i64(keys.total_rounds)).ok()?,
+            win_status,
+            reason: entity.get_i64(keys.win_reason),
+        })
     }
 }
 
@@ -1223,7 +1335,6 @@ struct RoundTracker {
     freeze_end_tick: Option<i32>,
     prev_freeze: bool,
     prev_total: i32,
-    keys: Option<GameRulesKeys>,
 }
 
 impl RoundTracker {
@@ -1237,44 +1348,28 @@ impl RoundTracker {
         self.prev_freeze = false;
     }
 
-    fn observe(&mut self, ctx: &Context) {
-        let Some((_, entity)) = ctx
-            .entities()
-            .iter()
-            .find(|(_, e)| e.class_name.as_ref() == GAME_RULES_CLASS)
-        else {
-            return;
-        };
-        let Some(serializer) = ctx.serializers().get(GAME_RULES_CLASS) else {
-            return;
-        };
-        let keys = self
-            .keys
-            .get_or_insert_with(|| GameRulesKeys::resolve(serializer));
-
-        let warmup = entity.get_bool(keys.warmup);
-        let freeze = entity.get_bool(keys.freeze);
-        let Ok(total) = i32::try_from(entity.get_i64(keys.total_rounds)) else {
-            return;
-        };
-
+    fn advance(&mut self, tick: i32, rules: RuleState) {
+        let RuleState {
+            warmup,
+            freeze,
+            total,
+            win_status,
+            reason,
+        } = rules;
         // Emit before processing this tick's freeze transition: the deciding
         // round and post-game freeze can begin on the same tick.
         if total < self.prev_total {
             self.roll_back_to(total);
         } else if !warmup && total == self.prev_total + 1 {
-            let win_status = entity.get_i64(keys.win_status);
-            let (Ok(winner), Ok(reason)) = (
-                i32::try_from(win_status),
-                i32::try_from(entity.get_i64(keys.win_reason)),
-            ) else {
+            let (Ok(winner), Ok(reason)) = (i32::try_from(win_status), i32::try_from(reason))
+            else {
                 return;
             };
             self.rounds.push(Round {
                 round_num: total,
                 start_tick: self.start_tick,
                 freeze_end_tick: self.freeze_end_tick,
-                end_tick: ctx.tick(),
+                end_tick: tick,
                 official_end_tick: None,
                 winner,
                 winner_side: team_name(win_status).to_string(),
@@ -1291,12 +1386,12 @@ impl RoundTracker {
                 if let Some(last) = self.rounds.last_mut()
                     && last.official_end_tick.is_none()
                 {
-                    last.official_end_tick = Some(ctx.tick());
+                    last.official_end_tick = Some(tick);
                 }
-                self.start_tick = Some(ctx.tick());
+                self.start_tick = Some(tick);
                 self.freeze_end_tick = None;
             } else if !freeze && self.prev_freeze {
-                self.freeze_end_tick = Some(ctx.tick());
+                self.freeze_end_tick = Some(tick);
             }
         }
 
@@ -1352,12 +1447,6 @@ pub struct EventDatasets {
     pub bomb: Vec<BombEvent>,
     pub blinds: Vec<Blind>,
     pub shots: Vec<Shot>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EventDatasetMode {
-    Full,
-    PlayerStats,
 }
 
 /// The entity-derived inputs used to compute player statistics in one pass.
@@ -1422,6 +1511,7 @@ fn det_dist2(d: &Detonation, x: f32, y: f32, z: f32) -> f32 {
 #[derive(Default)]
 struct EventSegment {
     events: EventDatasets,
+    // Filled once, in playback order, after combat segments have been joined.
     rounds: Vec<Round>,
     players: Vec<Player>,
     first_tick: Option<i32>,
@@ -1431,7 +1521,7 @@ struct EventSegment {
     pending_damage_weapons: Vec<(usize, u32)>,
 }
 
-fn merge_event_segments(parts: Vec<EventSegment>) -> EventSegment {
+fn merge_event_segments(parts: impl IntoIterator<Item = EventSegment>) -> EventSegment {
     let mut parts = parts.into_iter();
     // The first segment has no preceding boundary. Reuse its buffers directly.
     let mut merged = parts.next().unwrap_or_default();
@@ -1464,9 +1554,6 @@ fn merge_event_segments(parts: Vec<EventSegment>) -> EventSegment {
         merged.events.bomb.append(&mut part.events.bomb);
         merged.events.blinds.append(&mut part.events.blinds);
         merged.events.shots.append(&mut part.events.shots);
-        // Only a serial pass reconstructs rounds and the roster.
-        merged.rounds.append(&mut part.rounds);
-        merged.players.append(&mut part.players);
         merged.last_flash.extend(part.last_flash);
     }
     merged
@@ -1539,6 +1626,7 @@ field_keys! {
     /// Pawn field keys read for every [`Shot`], resolved once per pass: the shooter's
     /// view angles, scoped flag, and active-weapon handle.
     ShotKeys(ctx: &Context) {
+        paths SHOT_FIELDS;
         let key = class_keys(ctx, PLAYER_PAWN_CLASS);
         angles => "m_angEyeAngles",
         scoped => "m_bIsScoped",
@@ -1630,14 +1718,13 @@ fn fill_stats_shot(
 /// the previous tick's duration per pawn identity across calls.
 fn detect_blinds(
     ctx: &Context,
-    detonations: &HashMap<i32, Vec<Detonation>>,
+    dets: &[Detonation],
     prev_flash: &mut HashMap<EntityId, f32>,
     flash_key: Option<u64>,
     pk: &PawnKeys,
     ck: &CtrlKeys,
     out: &mut Vec<Blind>,
 ) {
-    let dets = detonations.get(&ctx.tick());
     for &idx in ctx.entities().updated_indices() {
         let Some(pawn) = ctx.entities().get(idx) else {
             continue;
@@ -1653,9 +1740,9 @@ fn detect_blinds(
         if cur <= FLASH_MIN_DURATION || cur <= prev + FLASH_EDGE_MARGIN {
             continue;
         }
-        let Some(dets) = dets else {
+        if dets.is_empty() {
             continue;
-        };
+        }
         let victim = resolve_from_pawn(ctx, pawn, pk, ck);
         // Attribute to the nearest detonation (by victim position); with a single
         // detonation this is unambiguous.
@@ -1694,50 +1781,18 @@ impl Parser {
     /// Playback follows the game-rules entity continuously, including across
     /// full packets and server round restores.
     pub fn rounds(&self) -> Result<Vec<Round>> {
-        let mut rounds = self
-            .collect_class(GAME_RULES_CLASS, RoundTracker::observe)?
-            .rounds;
-        if !rounds.is_empty() {
-            let deaths = self
-                .events_ref()?
-                .iter()
-                .filter(|e| e.name == "player_death");
-            let kills = deaths.map(|e| (e.tick, Keys(&e.keys).get("weapon").unwrap_or_default()));
-            mark_knife_rounds(&mut rounds, kills);
-        }
-        Ok(rounds)
+        Ok(self.rounds_with_coverage()?.0)
     }
 
     /// Whether the first and last recorded game states are outside live play.
-    ///
-    /// Used to reject multipart recordings that cut through an unfinished round.
-    /// A missing game-rules schema or entity provides no boundary evidence.
-    pub fn round_coverage(&self) -> Result<(Option<bool>, Option<bool>)> {
-        let mut first = None;
-        let mut last = None;
-        let mut keys = None;
+    /// Missing boundary keys provide no evidence. Use [Self::rounds_with_coverage]
+    /// when the round rows are also needed.
+    pub fn round_coverage(&self) -> Result<RoundCoverage> {
+        let mut reader = RuleReader::default();
         self.run_to_end_filtered(&HashSet::from([GAME_RULES_CLASS]), |ctx| {
-            let Some((_, entity)) = ctx
-                .entities()
-                .iter()
-                .find(|(_, e)| e.class_name.as_ref() == GAME_RULES_CLASS)
-            else {
-                return;
-            };
-            let Some(serializer) = ctx.serializers().get(GAME_RULES_CLASS) else {
-                return;
-            };
-            let keys = keys.get_or_insert_with(|| GameRulesKeys::resolve(serializer));
-            if keys.freeze.is_none() || keys.warmup.is_none() || keys.win_status.is_none() {
-                return;
-            }
-            let outside_live = entity.get_bool(keys.freeze)
-                || entity.get_bool(keys.warmup)
-                || entity.get_i64(keys.win_status) != 0;
-            first.get_or_insert(outside_live);
-            last = Some(outside_live);
+            reader.read(ctx);
         })?;
-        Ok((first, last))
+        Ok(reader.coverage)
     }
 
     /// Build [`kills`](Self::kills), [`damages`](Self::damages),
@@ -1761,12 +1816,25 @@ impl Parser {
         &self,
         selection: EventDatasetSelection,
     ) -> Result<EventDatasets> {
-        if !selection.any() {
-            return Ok(EventDatasets::default());
+        Ok(self
+            .collect_datasets(DatasetSelection {
+                events: selection,
+                ..Default::default()
+            })?
+            .events)
+    }
+
+    fn mark_trades(&self, kills: &mut [Kill]) {
+        if kills.is_empty() {
+            return;
         }
-        let (events, _, _) =
-            self.collect_event_datasets(EventDatasetMode::Full, false, selection, selection.shots)?;
-        Ok(events)
+        // A trade can cross a segment boundary. Classify the ordered union once.
+        for (death, revenge) in trade_pairs(kills, trade_ticks(self.tickrate())) {
+            kills[death].victim_traded = true;
+            kills[revenge].is_trade = true;
+            kills[revenge].traded_death_tick = Some(kills[death].tick);
+            kills[revenge].traded_steamid = kills[death].victim_steamid;
+        }
     }
 
     /// Collect the event, round, and roster inputs needed for player stats.
@@ -1791,10 +1859,18 @@ impl Parser {
     ) -> Result<PlayerStatsInputs> {
         let collect_rounds = existing_rounds.is_none();
         let selection = EventDatasetSelection::PLAYER_STATS.union(extra_full);
-        let (events, collected_rounds, players) = self.collect_event_datasets(
-            EventDatasetMode::PlayerStats,
-            collect_rounds,
-            selection,
+        let Datasets {
+            events,
+            players,
+            rounds: collected_rounds,
+            ..
+        } = self.collect_selected(
+            DatasetSelection {
+                events: selection,
+                rounds: collect_rounds,
+                players: true,
+                ..Default::default()
+            },
             extra_full.shots,
         )?;
         let rounds = existing_rounds.map_or(collected_rounds, <[Round]>::to_vec);
@@ -1809,306 +1885,6 @@ impl Parser {
                 blinds: true,
                 shots: extra_full.shots,
             },
-        })
-    }
-
-    fn collect_event_datasets(
-        &self,
-        mode: EventDatasetMode,
-        collect_rounds: bool,
-        selection: EventDatasetSelection,
-        full_shots: bool,
-    ) -> Result<(EventDatasets, Vec<Round>, Vec<Player>)> {
-        let properties = if mode == EventDatasetMode::Full {
-            self.combat_properties(selection, full_shots)?
-        } else {
-            None
-        };
-        let properties = properties.as_ref();
-        // A metadata-only scan carries late baselines and descriptors to workers.
-        // Round and roster reconstruction remains serial.
-        let parallel = mode == EventDatasetMode::Full
-            && !collect_rounds
-            && segment_budget() > 1
-            && !self.combat_bootstrap()?.class_schema_changed;
-        let parts = self.map_segments(parallel, |segment| {
-            self.collect_event_segment(
-                mode,
-                collect_rounds,
-                selection,
-                full_shots,
-                properties,
-                segment,
-            )
-        })?;
-        let mut segment = merge_event_segments(parts);
-        if selection.kills {
-            // A trade can cross a segment boundary. Classify the ordered union once.
-            let kills = &mut segment.events.kills;
-            for (death, revenge) in trade_pairs(kills, trade_ticks(self.tickrate())) {
-                kills[death].victim_traded = true;
-                kills[revenge].is_trade = true;
-                kills[revenge].traded_death_tick = Some(kills[death].tick);
-                kills[revenge].traded_steamid = kills[death].victim_steamid;
-            }
-        }
-        Ok((segment.events, segment.rounds, segment.players))
-    }
-
-    /// Inputs read by full combat rows. Round/roster collection keeps full fields.
-    fn combat_properties(
-        &self,
-        selection: EventDatasetSelection,
-        full_shots: bool,
-    ) -> Result<Option<pbdems2::PropertyFilter>> {
-        let mut pawn: Vec<String> = ["m_iTeamNum", "m_hController", "m_hOriginalController"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        pawn.extend(
-            [
-                "m_cellX", "m_cellY", "m_cellZ", "m_vecX", "m_vecY", "m_vecZ",
-            ]
-            .map(|axis| format!("{ORIGIN_PATH}.{axis}")),
-        );
-        if selection.blinds {
-            pawn.push("m_flFlashDuration".into());
-        }
-        if selection.shots && full_shots {
-            pawn.extend(["m_angEyeAngles", "m_bIsScoped"].map(str::to_owned));
-        }
-        if (selection.shots && full_shots) || selection.damages {
-            pawn.push("m_pWeaponServices.m_hActiveWeapon".into());
-        }
-        let mut classes = vec![
-            (PLAYER_PAWN_CLASS, pawn),
-            (
-                PLAYER_CONTROLLER_CLASS,
-                vec!["m_steamID".into(), "m_iszPlayerName".into()],
-            ),
-        ];
-        if selection.bomb {
-            classes.push((PLANTED_C4_CLASS, vec!["m_nBombSite".into()]));
-        }
-        if selection.shots && full_shots {
-            classes.extend(
-                weapon_classes()
-                    .map(|class| (class, vec!["m_iClip1".into(), "m_fAccuracyPenalty".into()])),
-            );
-        }
-        if selection.damages {
-            // Damage rows name the attacker's active weapon variant, which is read
-            // from the item definition of the variant classes.
-            for class in VARIANT_CLASSES {
-                let fields = VARIANT_FIELDS.map(str::to_owned);
-                match classes.iter_mut().find(|(c, _)| *c == *class) {
-                    Some((_, existing)) => existing.extend(fields),
-                    None => classes.push((*class, fields.to_vec())),
-                }
-            }
-        }
-        self.property_filter(classes)
-    }
-
-    fn collect_event_segment(
-        &self,
-        mode: EventDatasetMode,
-        collect_rounds: bool,
-        selection: EventDatasetSelection,
-        full_shots: bool,
-        properties: Option<&pbdems2::PropertyFilter>,
-        segment: Option<Segment>,
-    ) -> Result<EventSegment> {
-        let mut first_tick = None;
-        let mut kills = Vec::new();
-        let mut damages = Vec::new();
-        let mut bomb = Vec::new();
-        let mut blinds = Vec::new();
-        let mut shots = Vec::new();
-        let mut detonations: HashMap<i32, Vec<Detonation>> = HashMap::new();
-
-        let mut filter: HashSet<&str> = HashSet::from([PLAYER_PAWN_CLASS, PLAYER_CONTROLLER_CLASS]);
-        if selection.bomb {
-            filter.insert(PLANTED_C4_CLASS);
-        }
-        if full_shots && selection.shots {
-            // Fully enriched shots follow active-weapon handles for accuracy and clip.
-            filter.extend(weapon_classes());
-        }
-        if selection.damages {
-            filter.extend(VARIANT_CLASSES.iter().copied());
-        }
-        if mode == EventDatasetMode::PlayerStats {
-            filter.insert(TEAM_CLASS);
-            if collect_rounds {
-                filter.insert(GAME_RULES_CLASS);
-            }
-        }
-
-        let mut round_tracker = collect_rounds.then(RoundTracker::default);
-        let mut player_tracker =
-            (mode == EventDatasetMode::PlayerStats).then(PlayerTracker::default);
-        let mut pawn_keys: Option<PawnKeys> = None;
-        let mut ctrl_keys: Option<CtrlKeys> = None;
-        let mut site_key: Option<Option<u64>> = None;
-        let mut flash_key: Option<Option<u64>> = None;
-        let mut prev_flash: HashMap<EntityId, f32> = HashMap::new();
-        let mut shot_keys: Option<ShotKeys> = None;
-        let mut weapon_keys: HashMap<i32, (Option<u64>, Option<u64>)> = HashMap::new();
-        let mut damage_weapons: Option<(WeaponResolver, Option<u64>)> = None;
-        // Key weapon observations by the normalized handle, including the pawn serial.
-        let mut last_weapon = HashMap::new();
-        let mut pending_damage_weapons = Vec::new();
-        let has_prior_segment = segment.is_some_and(|(start, _)| start.is_some());
-
-        // These datasets consume legacy key/value pairs only. Select their
-        // event names up front so unrelated legacy events and all CS2 user
-        // messages are skipped without materializing owned payloads.
-        let event_names = selection.legacy_event_names();
-        self.run_legacy_event_segment(
-            &filter,
-            &event_names,
-            properties,
-            segment,
-            |ctx, events| {
-                first_tick.get_or_insert(ctx.tick());
-                if let Some(tracker) = &mut round_tracker {
-                    tracker.observe(ctx);
-                }
-                if let Some(tracker) = &mut player_tracker {
-                    tracker.observe(ctx);
-                }
-                let pk = pawn_keys.get_or_insert_with(|| PawnKeys::resolve(ctx));
-                let ck = ctrl_keys.get_or_insert_with(|| CtrlKeys::resolve(ctx));
-
-                for event in events {
-                    if selection.damages && event.name == "weapon_fire" {
-                        let keys = Keys(&event.keys);
-                        if let Some(fired) = keys.get("weapon")
-                            && let Some(name) =
-                                variant_name(fired.strip_prefix("weapon_").unwrap_or(fired))
-                            && let Some(pawn) = keys.pawn_handle("userid", "userid_pawn")
-                        {
-                            last_weapon.insert(pawn, name);
-                        }
-                    }
-                    match event.name.as_str() {
-                        "player_death" if selection.kills => {
-                            let mut kill = kill_event_fields(event);
-                            fill_kill(&mut kill, event, ctx, pk, ck);
-                            kills.push(kill);
-                        }
-                        "player_hurt" if selection.damages => {
-                            let mut damage = damage_event_fields(event);
-                            fill_damage(&mut damage, event, ctx, pk, ck);
-                            let keys = Keys(&event.keys);
-                            if let Some(attacker) = keys.pawn_handle("attacker", "attacker_pawn") {
-                                let (resolver, handle_key) =
-                                    damage_weapons.get_or_insert_with(|| {
-                                        let key = class_keys(ctx, PLAYER_PAWN_CLASS);
-                                        let handle = key("m_pWeaponServices.m_hActiveWeapon");
-                                        (WeaponResolver::new(ctx), handle)
-                                    });
-                                let active = ctx
-                                    .entities()
-                                    .get_by_handle(attacker)
-                                    .and_then(|pawn| pawn.get_handle(*handle_key))
-                                    .and_then(|h| ctx.entities().get_by_handle(h))
-                                    .and_then(|weapon| resolver.info(weapon))
-                                    .map(|info| info.name);
-                                if let Some(name) = active {
-                                    last_weapon.insert(attacker, name);
-                                }
-                                if let Some(&name) = last_weapon.get(&attacker) {
-                                    refine_damage_weapon(&mut damage.weapon, name);
-                                } else if has_prior_segment
-                                    && damage_weapon_variant(&damage.weapon).is_some()
-                                {
-                                    pending_damage_weapons.push((damages.len(), attacker));
-                                }
-                            }
-                            damages.push(damage);
-                        }
-                        "flashbang_detonate" if selection.blinds => {
-                            let keys = Keys(&event.keys);
-                            detonations.entry(event.tick).or_default().push(Detonation {
-                                thrower_user_id: keys.i32("userid"),
-                                thrower_pawn: keys.i64("userid_pawn"),
-                                x: keys.f32("x"),
-                                y: keys.f32("y"),
-                                z: keys.f32("z"),
-                            });
-                        }
-                        "weapon_fire" if selection.shots => {
-                            let mut shot = Shot {
-                                tick: event.tick,
-                                weapon: Keys(&event.keys).string("weapon"),
-                                ..Default::default()
-                            };
-                            if full_shots {
-                                let sk = shot_keys.get_or_insert_with(|| ShotKeys::resolve(ctx));
-                                fill_shot(&mut shot, event, ctx, pk, ck, sk, &mut weapon_keys);
-                            } else {
-                                fill_stats_shot(&mut shot, event, ctx, pk, ck);
-                            }
-                            shots.push(shot);
-                        }
-                        _ => {
-                            if selection.bomb
-                                && let Some((_, label)) =
-                                    BOMB_EVENTS.iter().find(|(name, _)| *name == event.name)
-                            {
-                                let sk = *site_key.get_or_insert_with(|| {
-                                    class_keys(ctx, PLANTED_C4_CLASS)("m_nBombSite")
-                                });
-                                let mut row = BombEvent {
-                                    tick: event.tick,
-                                    event: (*label).to_string(),
-                                    ..Default::default()
-                                };
-                                fill_bomb(&mut row, event, ctx, pk, ck, bomb_site(ctx, sk));
-                                bomb.push(row);
-                            }
-                        }
-                    }
-                }
-
-                if selection.blinds {
-                    // Blinds are found from a per-tick rising edge, so this runs every tick.
-                    let fk = *flash_key.get_or_insert_with(|| {
-                        class_keys(ctx, PLAYER_PAWN_CLASS)("m_flFlashDuration")
-                    });
-                    detect_blinds(ctx, &detonations, &mut prev_flash, fk, pk, ck, &mut blinds);
-                }
-            },
-        )?;
-
-        let events = EventDatasets {
-            kills,
-            damages,
-            bomb,
-            blinds,
-            shots,
-        };
-        let mut rounds = round_tracker
-            .map(|tracker| tracker.rounds)
-            .unwrap_or_default();
-        mark_knife_rounds(
-            &mut rounds,
-            events.kills.iter().map(|k| (k.tick, k.weapon.as_str())),
-        );
-        let players = player_tracker
-            .map(PlayerTracker::into_players)
-            .unwrap_or_default();
-
-        Ok(EventSegment {
-            events,
-            rounds,
-            players,
-            first_tick,
-            last_flash: prev_flash,
-            last_weapon,
-            pending_damage_weapons,
         })
     }
 
@@ -2151,186 +1927,6 @@ impl Parser {
             .bomb)
     }
 
-    /// Collect moving grenade samples and one row per observed smoke or fire
-    /// window. A smoke projectile can contribute both a trajectory and a cloud.
-    fn track_projectiles(
-        &self,
-        kinds_by_class: &HashMap<&str, Vec<ProjectileKind>>,
-    ) -> Result<Vec<(ProjectileKind, TrackedRow)>> {
-        let mut filter: HashSet<&str> = kinds_by_class.keys().copied().collect();
-        filter.insert(PLAYER_PAWN_CLASS);
-        filter.insert(PLAYER_CONTROLLER_CLASS);
-
-        let mut rows: Vec<(ProjectileKind, TrackedRow)> = Vec::new();
-        let mut pawn_keys: Option<PawnKeys> = None;
-        let mut ctrl_keys: Option<CtrlKeys> = None;
-        let mut pos_keys: HashMap<i32, PositionKeys> = HashMap::new();
-        let mut thrower_keys: HashMap<i32, [Option<u64>; 2]> = HashMap::new();
-        // A projectile's thrower does not change. Cache the resolved player by
-        // full entity identity to avoid repeated pawn and controller lookups.
-        // Retry unresolved entries on later ticks.
-        let mut throwers: HashMap<EntityId, ResolvedPlayer> = HashMap::new();
-
-        let mut trajectories = TrajectoryTracker::default();
-        let mut window_events = HashSet::new();
-        for kind in kinds_by_class.values().flatten() {
-            match kind {
-                ProjectileKind::Effect(WindowKind::Fire) => {
-                    window_events.extend(["inferno_startburn", "inferno_expire"]);
-                }
-                ProjectileKind::Effect(WindowKind::Smoke) => {
-                    window_events.extend(["smokegrenade_detonate", "smokegrenade_expired"]);
-                }
-                ProjectileKind::Grenade => {}
-            }
-        }
-        let mut active_windows = HashMap::new();
-        let mut window_ends = HashMap::new();
-        let mut effect_rows: HashMap<WindowKey, usize> = HashMap::new();
-
-        self.run_to_end_with_legacy_events_filtered(&filter, &window_events, |ctx, events| {
-            let mut closing = Vec::new();
-            for event in events {
-                let (kind, is_start) = match event.name.as_str() {
-                    "inferno_startburn" => (WindowKind::Fire, true),
-                    "inferno_expire" => (WindowKind::Fire, false),
-                    "smokegrenade_detonate" => (WindowKind::Smoke, true),
-                    "smokegrenade_expired" => (WindowKind::Smoke, false),
-                    _ => continue,
-                };
-                let id = Keys(&event.keys).i32("entityid");
-                if is_start {
-                    active_windows.insert((kind, id), event.tick);
-                } else if let Some(&start_tick) = active_windows.get(&(kind, id)) {
-                    let key = WindowKey {
-                        kind,
-                        index: id,
-                        start_tick,
-                    };
-                    window_ends.insert(key, event.tick);
-                    closing.push(key);
-                }
-            }
-            let pk = pawn_keys.get_or_insert_with(|| PawnKeys::resolve(ctx));
-            let ck = ctrl_keys.get_or_insert_with(|| CtrlKeys::resolve(ctx));
-
-            for (_, e) in ctx.entities().iter() {
-                if !e.active {
-                    continue;
-                }
-                let Some(kinds) = kinds_by_class.get(e.class_name.as_ref()) else {
-                    continue;
-                };
-                let Some(ser) = ctx.serializers().get(&e.class_name) else {
-                    continue;
-                };
-                let posk = pos_keys
-                    .entry(e.class_id)
-                    .or_insert_with(|| PositionKeys::resolve(|name| ser.resolve_field_key(name)));
-                let Some((x, y, z)) = posk.world(e) else {
-                    continue;
-                };
-
-                let fields = *thrower_keys.entry(e.class_id).or_insert_with(|| {
-                    [
-                        ser.resolve_field_key("m_hThrower"),
-                        ser.resolve_field_key("m_hOwnerEntity"),
-                    ]
-                });
-                let entity = e.id();
-                let thrower = throwers.entry(entity).or_default();
-                if thrower.steamid.is_none() && thrower.name.is_none() {
-                    *thrower = projectile_thrower_pawn(e, ctx.entities(), fields)
-                        .map(|pawn| resolve_from_pawn(ctx, pawn, pk, ck))
-                        .unwrap_or_default();
-                }
-
-                for &kind in kinds {
-                    let start_tick = match kind {
-                        ProjectileKind::Grenade => {
-                            let Some(start) = trajectories.observe(entity, ctx.tick(), (x, y, z))
-                            else {
-                                continue;
-                            };
-                            start
-                        }
-                        ProjectileKind::Effect(window_kind) => {
-                            let slot = (window_kind, e.index);
-                            let Some(&start_tick) = active_windows.get(&slot) else {
-                                continue;
-                            };
-                            let key = WindowKey {
-                                kind: window_kind,
-                                index: e.index,
-                                start_tick,
-                            };
-                            match effect_rows.entry(key) {
-                                Entry::Occupied(entry) => {
-                                    let (_, row) = &mut rows[*entry.get()];
-                                    if row.entity != entity {
-                                        // A reused slot cannot extend the old effect.
-                                        active_windows.remove(&slot);
-                                        continue;
-                                    }
-                                    row.end_tick = ctx.tick();
-                                    if row.thrower.steamid.is_none() && thrower.steamid.is_some() {
-                                        row.thrower = thrower.clone();
-                                    }
-                                    continue;
-                                }
-                                Entry::Vacant(entry) => {
-                                    entry.insert(rows.len());
-                                }
-                            }
-                            start_tick
-                        }
-                    };
-
-                    rows.push((
-                        kind,
-                        TrackedRow {
-                            tick: ctx.tick(),
-                            entity,
-                            projectile_type: grenade_type(&e.class_name).unwrap_or("grenade"),
-                            x,
-                            y,
-                            z,
-                            thrower: thrower.clone(),
-                            start_tick,
-                            end_tick: ctx.tick(),
-                        },
-                    ));
-                }
-            }
-            for window in closing {
-                let slot = (window.kind, window.index);
-                if active_windows.get(&slot) == Some(&window.start_tick) {
-                    active_windows.remove(&slot);
-                }
-            }
-            trajectories.finish_tick(ctx.tick());
-        })?;
-        for (kind, row) in &mut rows {
-            match *kind {
-                ProjectileKind::Grenade => {
-                    row.end_tick = trajectories.end_tick(row.entity, row.start_tick);
-                }
-                ProjectileKind::Effect(kind) => {
-                    let key = WindowKey {
-                        kind,
-                        index: row.entity.index,
-                        start_tick: row.start_tick,
-                    };
-                    if let Some(&end_tick) = window_ends.get(&key) {
-                        row.end_tick = end_tick;
-                    }
-                }
-            }
-        }
-
-        Ok(rows)
-    }
-
     /// Build the three projectile datasets — [`grenades`](Self::grenades),
     /// [`fires`](Self::fires), [`smokes`](Self::smokes) — in a **single** entity
     /// decode pass instead of one each.
@@ -2343,84 +1939,12 @@ impl Parser {
 
     /// Collect only the requested projectile datasets in one parser pass.
     pub fn projectiles_selected(&self, selection: ProjectileSelection) -> Result<Projectiles> {
-        if !selection.any() {
-            return Ok(Projectiles::default());
-        }
-
-        // Every grenade projectile class is a grenade trajectory; CInferno is a
-        // fire; CSmokeGrenadeProjectile is *also* a smoke (its cloud), so that
-        // class carries two trackers.
-        let mut kinds_by_class: HashMap<&str, Vec<ProjectileKind>> = HashMap::new();
-        if selection.grenades {
-            kinds_by_class.extend(
-                grenade_projectile_classes().map(|class| (class, vec![ProjectileKind::Grenade])),
-            );
-        }
-        if selection.fires {
-            kinds_by_class
-                .entry(INFERNO_CLASS)
-                .or_default()
-                .push(ProjectileKind::Effect(WindowKind::Fire));
-        }
-        if selection.smokes {
-            kinds_by_class
-                .entry(SMOKE_CLASS)
-                .or_default()
-                .push(ProjectileKind::Effect(WindowKind::Smoke));
-        }
-
-        let mut out = Projectiles::default();
-        for (kind, r) in self.track_projectiles(&kinds_by_class)? {
-            let (entity_id, entity_serial) = (r.entity.index, r.entity.serial);
-            let ResolvedPlayer {
-                name: thrower_name,
-                steamid: thrower_steamid,
-                side: thrower_side,
-                ..
-            } = r.thrower;
-            match kind {
-                ProjectileKind::Grenade => out.grenades.push(Grenade {
-                    tick: r.tick,
-                    thrower_name,
-                    thrower_steamid,
-                    thrower_side,
-                    grenade_type: r.projectile_type.to_string(),
-                    entity_id,
-                    entity_serial,
-                    x: r.x,
-                    y: r.y,
-                    z: r.z,
-                    start_tick: r.start_tick,
-                    end_tick: r.end_tick,
-                }),
-                ProjectileKind::Effect(WindowKind::Fire) => out.fires.push(Fire {
-                    start_tick: r.start_tick,
-                    end_tick: r.end_tick,
-                    thrower_name,
-                    thrower_steamid,
-                    thrower_side,
-                    fire_type: "inferno".to_string(),
-                    entity_id,
-                    entity_serial,
-                    x: r.x,
-                    y: r.y,
-                    z: r.z,
-                }),
-                ProjectileKind::Effect(WindowKind::Smoke) => out.smokes.push(Smoke {
-                    start_tick: r.start_tick,
-                    end_tick: r.end_tick,
-                    thrower_name,
-                    thrower_steamid,
-                    thrower_side,
-                    entity_id,
-                    entity_serial,
-                    x: r.x,
-                    y: r.y,
-                    z: r.z,
-                }),
-            }
-        }
-        Ok(out)
+        Ok(self
+            .collect_datasets(DatasetSelection {
+                projectiles: selection,
+                ..Default::default()
+            })?
+            .projectiles)
     }
 
     /// Position samples and observed bounds for thrown grenade trajectories.
@@ -2734,23 +2258,30 @@ pub struct ChatMessage {
     pub channel: Option<String>,
 }
 
+use awpy_proto::proto::{EBaseUserMessages, ECstrike15UserMessages};
+
+const SAY_TEXT: [u32; 2] = [
+    EBaseUserMessages::UmSayText as u32,
+    ECstrike15UserMessages::CsUmSayTextCsgoLegacy as u32,
+];
+const SAY_TEXT2: [u32; 2] = [
+    EBaseUserMessages::UmSayText2 as u32,
+    ECstrike15UserMessages::CsUmSayText2CsgoLegacy as u32,
+];
+
+pub(crate) fn is_chat_message(kind: u32) -> bool {
+    SAY_TEXT.contains(&kind)
+        || SAY_TEXT2.contains(&kind)
+        || kind == EBaseUserMessages::UmSayTextChannel as u32
+}
+
 fn decode_chat_message(event: &GameEvent) -> Option<ChatMessage> {
     use awpy_proto::proto::{
-        CUserMessageSayText, CUserMessageSayText2, CUserMessageSayTextChannel, EBaseUserMessages,
-        ECstrike15UserMessages,
+        CUserMessageSayText, CUserMessageSayText2, CUserMessageSayTextChannel,
     };
     use prost::Message as _;
 
-    let say_text = [
-        EBaseUserMessages::UmSayText as u32,
-        ECstrike15UserMessages::CsUmSayTextCsgoLegacy as u32,
-    ];
-    let say_text2 = [
-        EBaseUserMessages::UmSayText2 as u32,
-        ECstrike15UserMessages::CsUmSayText2CsgoLegacy as u32,
-    ];
-
-    if say_text2.contains(&event.msg_type) {
+    if SAY_TEXT2.contains(&event.msg_type) {
         let message = CUserMessageSayText2::decode(&event.payload[..]).ok()?;
         return Some(ChatMessage {
             tick: event.tick,
@@ -2760,7 +2291,7 @@ fn decode_chat_message(event: &GameEvent) -> Option<ChatMessage> {
             channel: message.messagename.filter(|channel| !channel.is_empty()),
         });
     }
-    if say_text.contains(&event.msg_type) {
+    if SAY_TEXT.contains(&event.msg_type) {
         let message = CUserMessageSayText::decode(&event.payload[..]).ok()?;
         return Some(ChatMessage {
             tick: event.tick,
@@ -2849,10 +2380,12 @@ impl Parser {
     /// number — and team numbers swap sides at halftime. They are therefore read
     /// at the same time as each player's side, so both describe the same moment.
     pub fn players(&self) -> Result<Vec<Player>> {
-        let filter: HashSet<&str> = HashSet::from([PLAYER_CONTROLLER_CLASS, TEAM_CLASS]);
-        let mut tracker = PlayerTracker::default();
-        self.run_to_end_filtered(&filter, |ctx| tracker.observe(ctx))?;
-        Ok(tracker.into_players())
+        Ok(self
+            .collect_datasets(DatasetSelection {
+                players: true,
+                ..Default::default()
+            })?
+            .players)
     }
 
     /// Every player's state at a single tick.
@@ -2911,59 +2444,108 @@ impl Parser {
 
         // No sampler: every tick in the window (contiguous range).
         if every.is_none() && ticks.is_empty() {
-            return self.collect_state_chunks(&filter, in_window);
+            return self.collect_state_chunks(
+                &filter,
+                self.sparse_snapshots(start_tick, end_tick, None)?,
+                in_window,
+            );
         }
 
         // Resolve the sampled tick set once, up front, so it does not depend on
         // how the demo is split into parallel segments.
-        let mut sampled: HashSet<i32> = ticks.clone();
-        if let Some(step) = every {
-            let mut last: Option<i32> = None;
-            for t in self.distinct_ticks()? {
-                if last.is_none_or(|l| t - l >= step) {
-                    sampled.insert(t);
-                    last = Some(t);
-                }
+        let mut sampled = every
+            .map(|step| self.periodic_ticks(step))
+            .transpose()?
+            .unwrap_or_default();
+        sampled.extend(ticks);
+        self.collect_state_chunks(
+            &filter,
+            self.sparse_snapshots(start_tick, end_tick, Some(sampled.len()))?,
+            move |t| sampled.contains(&t) && in_window(t),
+        )
+    }
+
+    fn periodic_ticks(&self, step: i32) -> Result<HashSet<i32>> {
+        let mut sampled = HashSet::new();
+        let mut last: Option<i32> = None;
+        for t in self.distinct_ticks()? {
+            if last.is_none_or(|l| i64::from(t) - i64::from(l) >= i64::from(step)) {
+                sampled.insert(t);
+                last = Some(t);
             }
         }
-        self.collect_state_chunks(&filter, move |t| sampled.contains(&t) && in_window(t))
+        Ok(sampled)
     }
 
     /// Collect player-state snapshots for every tick matching `predicate`, in one
-    /// pass. Decodes across keyframe segments in parallel (falling back to a
-    /// single serial pass when parallelism is disabled) — player pawn/controller
-    /// state is re-keyframed at every full packet, so the per-segment cold
-    /// restarts stitch back into the same result as a serial pass.
+    /// pass. Parallel segments restore the preceding string tables before
+    /// decoding the full packet so weapons inherit their class baselines.
     fn collect_state_chunks<C>(
         &self,
         filter: &HashSet<&str>,
+        sparse: bool,
         predicate: impl Fn(i32) -> bool + Sync,
     ) -> Result<Vec<C>>
     where
         C: Default + Extend<PlayerState> + Send,
     {
-        self.map_segments(true, |segment| {
-            let mut out = C::default();
-            let mut keys: Option<SnapshotKeys> = None;
-            let on_tick = |ctx: &Context| {
-                if predicate(ctx.tick()) {
-                    let keys = keys.get_or_insert_with(|| SnapshotKeys::resolve(ctx));
-                    out.extend(Self::player_states(ctx, keys));
+        let properties = self.tick_property_filter(batch::player_fields(
+            DatasetSelection {
+                snapshot_every: Some(1),
+                ..Default::default()
+            },
+            false,
+        ))?;
+        let parallel = properties.is_some() && self.can_segment()?;
+        if parallel {
+            self.prepare_snapshot_keyframes(sparse)?;
+        }
+        self.map_segments(parallel, |segment| {
+            let collect = |projection: Option<&pbdems2::PropertyFilter>| -> Result<C> {
+                let mut out = C::default();
+                let mut keys: Option<SnapshotKeys> = None;
+                let mut on_tick = |ctx: &Context| {
+                    if predicate(ctx.tick()) {
+                        let keys = keys.get_or_insert_with(|| SnapshotKeys::resolve(ctx));
+                        out.extend(Self::player_states(ctx, keys));
+                    }
+                };
+                match segment {
+                    Some(range) if sparse => {
+                        for (start, end) in self.snapshot_ranges(range, &predicate)? {
+                            self.decode_segment_with_properties(
+                                start,
+                                end,
+                                filter,
+                                projection,
+                                &mut on_tick,
+                            )?;
+                        }
+                    }
+                    Some((start, end)) => self
+                        .decode_segment_with_properties(start, end, filter, projection, on_tick)?,
+                    None => self.run_dataset_pass(
+                        filter,
+                        &HashSet::new(),
+                        false,
+                        projection,
+                        |state, _| on_tick(state),
+                    )?,
                 }
+                Ok(out)
             };
-            match segment {
-                None => self.run_to_end_filtered(filter, on_tick)?,
-                Some((start, end_tick)) => self.decode_segment(start, end_tick, filter, on_tick)?,
+            match properties.as_ref() {
+                Some(properties) => collect(Some(properties)).or_else(|_| collect(None)),
+                None => collect(None),
             }
-            Ok(out)
         })
     }
 
     /// Per-team economy and buy type for each round.
     ///
     /// One row per (round, side): the side's total equipment value once the buy
-    /// is locked (read at freeze end) and its `buy_type` classification. Reuses
-    /// the sampled-snapshot pass over the rounds' freeze-end ticks. Knife rounds
+    /// is locked (read at freeze end) and its `buy_type` classification. Samples
+    /// are retained at candidate round transitions. Knife rounds
     /// are excluded.
     pub fn round_economy(&self) -> Result<Vec<RoundEconomy>> {
         self.round_economy_with_pistols(None)
@@ -2974,40 +2556,43 @@ impl Parser {
         &self,
         pistols: Option<&HashSet<i32>>,
     ) -> Result<Vec<RoundEconomy>> {
-        let rounds = self.rounds()?;
+        let request = DatasetSelection {
+            round_economy: true,
+            ..Default::default()
+        };
+        Ok(self
+            .collect_batch(request, false)?
+            .finish(request, pistols)
+            .round_economy)
+    }
+
+    fn economy_ticks(rounds: &[Round]) -> HashMap<i32, usize> {
         // Freeze-end tick per round → its index. Knife rounds are skipped: their
         // "buy" is meaningless, and CS2 often numbers the knife round the same as
         // the real first round.
         let mut tick_to_round: HashMap<i32, usize> = HashMap::new();
-        let mut ticks: HashSet<i32> = HashSet::new();
         for (i, r) in rounds.iter().enumerate() {
             if r.is_knife_round {
                 continue;
             }
             let t = r.freeze_end_tick.or(r.start_tick).unwrap_or(r.end_tick);
             tick_to_round.insert(t, i);
-            ticks.insert(t);
         }
-        let states = self.snapshots_query(None, &ticks, i32::MIN, i32::MAX)?;
-        Ok(Self::summarize_round_economy(
-            &rounds,
-            &tick_to_round,
-            &states,
-            pistols,
-        ))
+        tick_to_round
     }
 
     fn summarize_round_economy(
         rounds: &[Round],
         tick_to_round: &HashMap<i32, usize>,
-        states: &[PlayerState],
+        states: impl IntoIterator<Item = impl Into<EconomyPlayer>>,
         pistols: Option<&HashSet<i32>>,
     ) -> Vec<RoundEconomy> {
         // (round index, side) -> (equipment sum, player count), plus each round's
         // per-player side, for detecting the halftime side switch below.
         let mut agg: HashMap<(usize, &'static str), (i32, i32)> = HashMap::new();
         let mut round_sides: HashMap<usize, HashMap<u64, &'static str>> = HashMap::new();
-        for s in states {
+        for player in states {
+            let s = player.into();
             if let (Some(&round), Some(side @ ("terrorist" | "counter-terrorist"))) =
                 (tick_to_round.get(&s.tick), s.side)
             {
@@ -3016,7 +2601,9 @@ impl Parser {
                 let e = agg.entry((round, side)).or_insert((0, 0));
                 e.0 += s.equipment_value;
                 e.1 += 1;
-                if let Some(steamid) = s.steamid {
+                if pistols.is_none()
+                    && let Some(steamid) = s.steamid
+                {
                     round_sides.entry(round).or_default().insert(steamid, side);
                 }
             }
@@ -3025,25 +2612,16 @@ impl Parser {
         // Pistol rounds: the first round played, plus the first round whose sides
         // are flipped from the previous one (the halftime switch). Overtime's
         // later switches aren't pistols — their equipment classifies normally.
-        let mut ordered: Vec<usize> = round_sides.keys().copied().collect();
+        let mut ordered: Vec<_> = round_sides.keys().copied().collect();
         ordered.sort_unstable();
-        let mut pistol_rounds: HashSet<usize> = ordered.first().copied().into_iter().collect();
-        for pair in ordered.windows(2) {
-            if sides_flipped(&round_sides[&pair[0]], &round_sides[&pair[1]]) {
-                pistol_rounds.insert(pair[1]);
-                break;
-            }
-        }
-
-        if let Some(pistols) = pistols {
-            pistol_rounds = rounds
-                .iter()
-                .enumerate()
-                .filter(|(_, round)| pistols.contains(&round.round_num))
-                .map(|(index, _)| index)
-                .collect();
-        }
-
+        let first = ordered.first().copied();
+        let switch = ordered.windows(2).find_map(|pair| {
+            sides_flipped(&round_sides[&pair[0]], &round_sides[&pair[1]]).then_some(pair[1])
+        });
+        let pistol = |i: usize| match pistols {
+            Some(numbers) => numbers.contains(&rounds[i].round_num),
+            None => Some(i) == first || Some(i) == switch,
+        };
         let mut out: Vec<RoundEconomy> = agg
             .into_iter()
             .map(
@@ -3051,7 +2629,7 @@ impl Parser {
                     round_num: rounds[round].round_num,
                     side,
                     equipment_value,
-                    buy_type: if pistol_rounds.contains(&round) {
+                    buy_type: if pistol(round) {
                         "pistol"
                     } else {
                         buy_type(equipment_value)
@@ -3092,9 +2670,20 @@ impl Parser {
     /// Read every active player pawn's state out of a parsed context, using
     /// field keys resolved once (see [`SnapshotKeys`]) rather than per tick.
     fn player_states(ctx: &Context, keys: &SnapshotKeys) -> Vec<PlayerState> {
+        let mut out = Vec::new();
+        Self::visit_players(ctx, keys, true, |state| out.push(state));
+        out
+    }
+
+    /// Economy samples need only identity, side and current equipment.
+    fn visit_players(
+        ctx: &Context,
+        keys: &SnapshotKeys,
+        full: bool,
+        mut emit: impl FnMut(PlayerState),
+    ) {
         let (pk, ck) = (&keys.pawn, &keys.ctrl);
         let mut owners = None;
-        let mut out = Vec::new();
         for (_, pawn) in ctx.entities().iter() {
             if !pawn.active || pawn.class_id != keys.pawn_class {
                 continue;
@@ -3103,6 +2692,23 @@ impl Parser {
                 tick: ctx.tick(),
                 ..Default::default()
             };
+            // Skip reserve/uninitialized pawns: the engine keeps spare
+            // `CCSPlayerPawn` entities that sit at the world origin with no team.
+            // A pawn in play is always on T or CT — dead players keep their team
+            // — so a real team assignment is the reliable signal. (Don't gate on
+            // the controller: a live player's controller can momentarily fail to
+            // resolve, leaving a real row with no Steam id or name.)
+            let team = pawn.get_i64(pk.team);
+            if team <= 0 {
+                continue;
+            }
+            state.side = Some(team_name(team));
+            fill_snapshot_identity(&mut state, pawn, ctx.entities(), pk, ck, &mut owners);
+            state.equipment_value = i32::try_from(pawn.get_i64(keys.equip)).unwrap_or_default();
+            if !full {
+                emit(state);
+                continue;
+            }
             if let Some((x, y, z)) = pk.position.world(pawn) {
                 (state.x, state.y, state.z) = (Some(x), Some(y), Some(z));
             }
@@ -3122,7 +2728,6 @@ impl Parser {
             state.yaw = angles[1];
             state.health = i32::try_from(pawn.get_i64(keys.health)).unwrap_or_default();
             state.armor = i32::try_from(pawn.get_i64(keys.armor)).unwrap_or_default();
-            state.equipment_value = i32::try_from(pawn.get_i64(keys.equip)).unwrap_or_default();
             state.equipment_value_round_start =
                 i32::try_from(pawn.get_i64(keys.equip_round_start)).unwrap_or_default();
             state.has_helmet = pawn.get_bool(keys.has_helmet);
@@ -3172,21 +2777,8 @@ impl Parser {
                     *held = i32::try_from(ammo).unwrap_or(i32::MAX);
                 }
             }
-            // Skip reserve/uninitialized pawns: the engine keeps spare
-            // `CCSPlayerPawn` entities that sit at the world origin with no team.
-            // A pawn in play is always on T or CT — dead players keep their team
-            // — so a real team assignment is the reliable signal. (Don't gate on
-            // the controller: a live player's controller can momentarily fail to
-            // resolve, leaving a real row with no Steam id or name.)
-            let team = pawn.get_i64(pk.team);
-            if team <= 0 {
-                continue;
-            }
-            state.side = Some(team_name(team));
-            fill_snapshot_identity(&mut state, pawn, ctx.entities(), pk, ck, &mut owners);
-            out.push(state);
+            emit(state);
         }
-        out
     }
 
     /// Read the named legacy game events and resolve [`EVENT_PLAYER_ROLES`]
@@ -3272,154 +2864,12 @@ impl Parser {
     /// reported (and the knife is excluded entirely). The decode is filtered to
     /// player pawn/controller and known weapon classes.
     pub fn item_events(&self) -> Result<Vec<ItemEvent>> {
-        field_keys! {
-            /// Field keys on a weapon serializer, resolved once per class.
-            WeaponKeys(ctx: &Context, class: &str) {
-                let key = class_keys(ctx, class);
-                owner => "m_hOwnerEntity",
-                xuid_low => "m_OriginalOwnerXuidLow",
-                xuid_high => "m_OriginalOwnerXuidHigh",
-                dropped_time => "m_flDroppedAtTime",
-                near_buy_zone => "m_bDroppedNearBuyZone",
-            }
-        }
-
-        impl WeaponKeys {
-            /// Combine the split `m_OriginalOwnerXuid{Low,High}` into a Steam id.
-            fn original_owner(&self, w: &Entity) -> Option<u64> {
-                let id = (u64::from(w.get_u32(self.xuid_high)) << 32)
-                    | u64::from(w.get_u32(self.xuid_low));
-                (id > 0).then_some(id)
-            }
-        }
-
-        // Each pawn's held weapon handles, in loadout-slot order.
-        let mut inventories: HashMap<EntityId, Vec<u32>> = HashMap::new();
-        let mut prev_money: HashMap<u64, i32> = HashMap::new();
-        let mut weapon_keys: HashMap<i32, WeaponKeys> = HashMap::new();
-        let mut keys: Option<SnapshotKeys> = None;
-        let mut out: Vec<ItemEvent> = Vec::new();
-
-        self.run_to_end_filtered(&snapshot_filter(), |ctx| {
-            for change in ctx.entities().entity_changes() {
-                if change.kind == EntityChangeKind::Deleted
-                    && change.class_name.as_ref() == PLAYER_PAWN_CLASS
-                {
-                    inventories.remove(&change.id());
-                }
-            }
-            let keys = keys.get_or_insert_with(|| SnapshotKeys::resolve(ctx));
-
-            for (_, pawn) in ctx.entities().iter() {
-                if !pawn.active || pawn.class_id != keys.pawn_class {
-                    continue;
-                }
-                let pawn_id = pawn.id();
-                let count = usize::try_from(pawn.get_i64(keys.weapon_count))
-                    .unwrap_or_default()
-                    .min(keys.weapons.len());
-                let mut current: Vec<u32> = Vec::with_capacity(count);
-                for handle in keys.weapons[..count]
-                    .iter()
-                    .filter_map(|&k| pawn.get_handle(k))
-                {
-                    if !current.contains(&handle) {
-                        current.push(handle);
-                    }
-                }
-                let previous = inventories.remove(&pawn_id).unwrap_or_default();
-                let actor = resolve_from_pawn(ctx, pawn, &keys.pawn, &keys.ctrl);
-
-                // Without a Steam id we cannot classify or key money; the
-                // inventory still updates so a later resolved tick diffs cleanly.
-                if let Some(steamid) = actor.steamid {
-                    // Money change for this player this tick (purchases spend money).
-                    let account = pawn
-                        .get_handle(keys.pawn.controller)
-                        .and_then(|h| ctx.entities().get_by_handle(h))
-                        .and_then(|controller| {
-                            i32::try_from(controller.get_i64(keys.ctrl.money)).ok()
-                        });
-                    let delta = match (account, prev_money.get(&steamid)) {
-                        (Some(a), Some(&p)) => a - p,
-                        _ => 0,
-                    };
-                    if let Some(a) = account {
-                        prev_money.insert(steamid, a);
-                    }
-
-                    let acquired = current.iter().filter(|h| !previous.contains(h));
-                    let released = previous.iter().filter(|h| !current.contains(h));
-                    let changes = acquired
-                        .map(|&h| (h, true))
-                        .chain(released.map(|&h| (h, false)));
-                    for (handle, is_acquired) in changes {
-                        let Some(weapon) = ctx.entities().get_by_handle(handle) else {
-                            continue;
-                        };
-                        let Some(info) = keys.weapon_resolver.info(weapon) else {
-                            continue;
-                        };
-                        if info.slot == WeaponSlot::Melee {
-                            continue;
-                        }
-                        let wk = weapon_keys
-                            .entry(weapon.class_id)
-                            .or_insert_with(|| WeaponKeys::resolve(ctx, &weapon.class_name));
-                        let original_owner = wk.original_owner(weapon);
-                        let (action, cost, near_buy_zone) = if is_acquired {
-                            // Free default items (side pistols, bomb) are never
-                            // bought; their grant coincides with a money reset, so
-                            // gate them out of the purchase branch. A large drop is
-                            // likewise a reset.
-                            let buyable = !FREE_DEFAULT_ITEMS.contains(&info.name);
-                            if buyable && delta < 0 && -delta <= MAX_PURCHASE_COST {
-                                ("purchase", Some(-delta), None)
-                            } else if original_owner != Some(steamid)
-                                || weapon.get_f32(wk.dropped_time) > 0.0
-                            {
-                                // Someone else's weapon, or your own previously
-                                // dropped one. Fresh self-owned gear is the default
-                                // spawn loadout, which is skipped.
-                                ("pickup", None, None)
-                            } else {
-                                continue;
-                            }
-                        } else {
-                            // A weapon left on the ground (live, no pawn owner) is a
-                            // drop; a consumed one (a thrown grenade) is not.
-                            let still_held = weapon
-                                .get_handle(wk.owner)
-                                .and_then(|h| ctx.entities().get_by_handle(h))
-                                .is_some_and(|owner| owner.class_name.contains("PlayerPawn"));
-                            if still_held {
-                                continue;
-                            }
-                            ("drop", None, Some(weapon.get_bool(wk.near_buy_zone)))
-                        };
-                        out.push(ItemEvent {
-                            tick: ctx.tick(),
-                            entity_id: Some(pawn_id.index),
-                            entity_serial: Some(pawn_id.serial),
-                            action: action.to_string(),
-                            steamid: Some(steamid),
-                            name: actor.name.clone(),
-                            side: actor.side.clone(),
-                            item: info.name.to_string(),
-                            x: actor.x,
-                            y: actor.y,
-                            z: actor.z,
-                            original_owner_steamid: original_owner,
-                            cost,
-                            near_buy_zone,
-                        });
-                    }
-                }
-                inventories.insert(pawn_id, current);
-            }
-        })?;
-
-        Ok(out)
+        Ok(self
+            .collect_datasets(DatasetSelection {
+                item_events: true,
+                ..Default::default()
+            })?
+            .item_events)
     }
 }
 

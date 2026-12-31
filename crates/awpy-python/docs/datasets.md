@@ -27,13 +27,42 @@ The method returns `None` and caches the requested DataFrames.
 It validates all names before decoding and skips cached datasets.
 Use `Demo.available_datasets()` to list valid names.
 
-Combat datasets decode segments in parallel after a shared metadata scan.
-They retain only the entity properties needed by the requested tables.
-Requested `grenades`, `fires`, and `smokes` share one pass.
-Stats reuse combat, round, and roster inputs; their combined pass is serial.
-A combined stats request can also collect bomb and shot rows in that pass.
-Direct property access prepares its compatible event or projectile group.
-Use `load()` to restrict collection to a known set.
+For a mixed request, Awpy reads the entity fields needed by the selected
+datasets in one pass. For example, collect grenade trajectories, item events,
+round economy and one player sample every 64 ticks together.
+
+```python
+demo.load("grenades", "item_events", "round_economy", snapshot_every=64)
+positions = demo.snapshots(every=64)
+```
+
+`snapshot_every` must be a positive number of ticks. Only the most recently
+requested interval is cached. A different interval, a tick window, explicit
+ticks or an event filter runs a separate query. Calling `snapshots()` directly
+does not replace the cached interval. In multipart demos each file keeps its
+own sample. Round economy uses the game clock to find the end of freeze time,
+so changing the snapshot interval has no effect on buy classifications.
+
+To load a full match, request all tables and a sampling interval together.
+
+```python
+demo.load(*Demo.available_datasets(), snapshot_every=64)
+```
+
+Awpy divides eligible demos at full packets and decodes the segments in
+parallel. Each worker shares entity updates between the selected tables.
+The sample interval applies across the whole demo. Awpy merges results in
+match order so trades, purchases, grenade paths and smoke or fire durations
+can span a boundary. A round restore can discard an earlier round.
+
+The segment limit defaults to the available CPU count. Lower
+`AWPY_TICK_SEGMENTS` to reduce concurrent memory use or set it to `1` for
+continuous playback. Awpy also uses continuous playback when the recording
+lacks usable keyframes, the clock rewinds or the schema changes.
+Standalone combat, round and economy queries can also run in parallel.
+
+Stats reuse combat, round and roster inputs. Direct property access prepares the corresponding
+combat or projectile group. Use `load()` to limit collection to selected tables.
 
 Entity rows expose a slot (`entity_id`) and generation (`entity_serial`).
 Use both as the identity: the engine can reuse slots after deletion.
@@ -605,8 +634,11 @@ under the same rules as a single file.
 `stats` and `players` combine players by Steam ID and have no `part` column.
 Only completed rounds contribute to match totals. ADR, KAST, and headshot
 percentages use combined counts. Trades, flash effects,
-and entity state do not cross file boundaries. Pistol rounds are found across
-the whole map; a new recording does not start a new pistol round.
+and entity state do not cross file boundaries. `demo.round_economy` tracks
+pistol rounds across the whole match. Starting a new recording does not
+reset the count. Each `demo.parts[i].round_economy` treats that recording
+as a standalone demo. Reading either result first gives the same classifications
+for each scope.
 
 Use `part=` for explicit ticks or tick windows. Stride and event-name queries
 can read all parts. `demo.parts[index]` gives one recording as a `Demo`,
@@ -616,8 +648,9 @@ which is useful for plots and other tools that take one demo. `demo.paths` and
 `convars` uses the last recorded value; use a part's `convars` for local values.
 
 A single file, including a one-element sequence, keeps its existing schema.
-Single-file construction remains lazy. Multipart construction reads round
-boundaries to check that the files can be combined.
+Single-file construction remains lazy. Opening a multipart demo checks
+the boundaries and caches the rounds in one pass per recording. Reading
+`demo.rounds` then uses those cached rows.
 
 <a id="game-state-snapshots"></a>
 
@@ -688,8 +721,16 @@ The mapping has synthetic tests but has not yet been checked against a
 demo that contains quiet reloads.
 
 See {doc}`reference` or `awpy.SNAPSHOT_PROPERTIES` for engine properties.
-Snapshot weapon names use item definitions for variants such as the MP5-SD
-and knife models. Event weapon strings can differ.
+
+For `active_weapon`, `primary_weapon`, `secondary_weapon`, and `inventory`,
+Awpy checks the item definition and then the subclass ID to distinguish
+knife models and weapons that share a class, such as `mp5sd` and `mp7`.
+If neither field identifies a variant, Awpy uses the class's default
+short name. Event weapon strings can differ.
+
+Keyframes can omit unchanged weapon defaults. When seeking or starting
+a parallel segment, Awpy restores those defaults from earlier packets.
+Reusing the same `Demo` lets later queries reuse the cached keyframe data.
 
 Awpy counts held grenades from recorded ammo, including zero. When ammo is
 missing, it counts inventory handles.
@@ -711,8 +752,13 @@ fig, ax = plot.frame(demo.header["map_name"], players)
 ```
 
 Requests for one to four explicit ticks, without other selectors, use seeking.
-Other requests decode keyframe segments in parallel.
-A coarse stride reduces output, but decoding can still be required between samples.
+For short windows and sparse tick lists, Awpy can skip keyframe intervals
+without requested ticks. In each remaining interval it decodes up to the last
+requested tick. A periodic stride stays aligned to the recording when you
+also supply a window or explicit ticks.
+
+On recordings with clock rewinds or schema changes, Awpy uses continuous
+playback. Set `AWPY_TICK_SEGMENTS=1` to use a single segment.
 
 <a id="any-game-event-demoevents"></a>
 <a id="any-game-event-demo-events"></a>

@@ -61,19 +61,8 @@ struct LegacyEventIdentity {
     event_id: Option<i32>,
 }
 
-#[derive(Clone)]
-pub(crate) struct MetadataUpdate {
-    pub(crate) offset: usize,
-    value: MetadataValue,
-}
-
-#[derive(Clone)]
-enum MetadataValue {
-    Create(CsvcMsgCreateStringTable),
-    Update(CsvcMsgUpdateStringTable),
-    TickInterval(f32),
-    Descriptor(i32, EventDescriptor),
-}
+/// Planned full-packet offsets and the state immediately before each one.
+pub(super) type Keyframes = HashMap<usize, Option<(crate::StringTableContainer, f32)>>;
 
 #[derive(Default)]
 pub(super) struct Cs2Adapter {
@@ -81,11 +70,10 @@ pub(super) struct Cs2Adapter {
     descriptors: HashMap<i32, EventDescriptor>,
     pub(super) tick_events: Vec<GameEvent>,
     pub(super) metadata_only: bool,
+    pub(super) collect_chat: bool,
+    pub(super) keyframes: Keyframes,
+    pub(super) local_class_names: bool,
     pub(super) use_update_lengths: bool,
-    pub(super) metadata_updates: Vec<MetadataUpdate>,
-    pub(super) class_schema_changed: bool,
-    metadata_seed: Option<Vec<MetadataUpdate>>,
-    command_offset: usize,
     event_collection: EventCollection,
 }
 
@@ -98,31 +86,32 @@ impl DemoAdapter for Cs2Adapter {
         body: &[u8],
         context: &mut CommandContext<'_, '_>,
     ) -> Result<()> {
-        self.command_offset = frame.offset();
-        if let Some(seed) = self.metadata_seed.take() {
-            for update in seed {
-                match update.value {
-                    MetadataValue::Create(message) => {
-                        context.create_string_table(create_string_table(message))?
-                    }
-                    MetadataValue::Update(message) => {
-                        context.update_string_table(update_string_table(message))?
-                    }
-                    MetadataValue::TickInterval(interval) => context.set_tick_interval(interval)?,
-                    MetadataValue::Descriptor(id, descriptor) => {
-                        self.install_descriptor(id, descriptor)
-                    }
-                }
+        if std::mem::take(&mut self.local_class_names) {
+            // Every entity change clones its class name. Give each worker
+            // independent Arc counters once, before decoding its first packet.
+            let classes: Vec<_> = context
+                .state()
+                .class_info()
+                .classes()
+                .iter()
+                .map(|class| {
+                    ClassEntry::new(
+                        class.class_id,
+                        class.network_name.as_ref(),
+                        class.table_name.clone(),
+                    )
+                })
+                .collect();
+            if !classes.is_empty() {
+                context.install_class_info(classes)?;
             }
         }
         match frame.header().cmd {
             demo_command::SEND_TABLES => {
-                self.class_schema_changed |= self.metadata_only;
                 let command = CDemoSendTables::decode(body)?;
                 context.install_serializers(decode_send_tables(command)?, DECODE_PROFILE)?;
             }
             demo_command::CLASS_INFO => {
-                self.class_schema_changed |= self.metadata_only;
                 let command = CDemoClassInfo::decode(body)?;
                 context.install_class_info(command.classes.into_iter().map(|class| {
                     ClassEntry::new(
@@ -141,6 +130,10 @@ impl DemoAdapter for Cs2Adapter {
                 )?;
             }
             demo_command::FULL_PACKET => {
+                if let Some(slot) = self.keyframes.get_mut(&frame.offset()) {
+                    let state = context.state();
+                    *slot = Some((state.string_tables().clone(), state.tick_interval()));
+                }
                 let command = CDemoFullPacket::decode(body)?;
                 if let Some(tables) = command.string_table {
                     context.apply_full_string_tables(tables.tables.into_iter().map(|table| {
@@ -183,19 +176,6 @@ impl CheckpointAdapter for Cs2Adapter {
 }
 
 impl Cs2Adapter {
-    pub(super) fn seed_metadata(&mut self, updates: &[MetadataUpdate]) {
-        self.metadata_seed = Some(updates.to_vec());
-    }
-
-    fn record_metadata(&mut self, value: MetadataValue) {
-        if self.metadata_only {
-            self.metadata_updates.push(MetadataUpdate {
-                offset: self.command_offset,
-                value,
-            });
-        }
-    }
-
     fn install_descriptor(&mut self, event_id: i32, descriptor: EventDescriptor) {
         let selected = matches!(
             &self.event_collection, EventCollection::Legacy { names, .. }
@@ -290,7 +270,10 @@ impl Cs2Adapter {
                 || awpy_command::is_user_message_type(message_type);
             let is_collected_event = (message_type == ge::SOURCE1_LEGACY_GAME_EVENT
                 && self.collects_legacy_events())
-                || (is_user_message && self.collects_user_messages());
+                || (is_user_message && self.collects_user_messages())
+                || (self.collect_chat
+                    && (message_type == svc::USER_MESSAGE
+                        || crate::datasets::is_chat_message(message_type)));
             if !(is_entity_message || is_descriptor || is_collected_event) {
                 continue;
             }
@@ -310,22 +293,15 @@ impl Cs2Adapter {
             match message_type {
                 svc::CREATE_STRING_TABLE => {
                     let message = CsvcMsgCreateStringTable::decode(payload)?;
-                    if self.metadata_only {
-                        self.record_metadata(MetadataValue::Create(message.clone()));
-                    }
                     context.create_string_table(create_string_table(message))?;
                 }
                 svc::UPDATE_STRING_TABLE => {
                     let message = CsvcMsgUpdateStringTable::decode(payload)?;
-                    if self.metadata_only {
-                        self.record_metadata(MetadataValue::Update(message.clone()));
-                    }
                     context.update_string_table(update_string_table(message))?;
                 }
                 svc::SERVER_INFO => {
                     let message = CsvcMsgServerInfo::decode(payload)?;
                     if let Some(tick_interval) = message.tick_interval {
-                        self.record_metadata(MetadataValue::TickInterval(tick_interval));
                         context.set_tick_interval(tick_interval)?;
                     }
                 }
@@ -348,12 +324,6 @@ impl Cs2Adapter {
                     for descriptor in message.descriptors {
                         let event_id = descriptor.eventid.unwrap_or_default();
                         let descriptor = EventDescriptor::from(descriptor);
-                        if self.metadata_only {
-                            self.record_metadata(MetadataValue::Descriptor(
-                                event_id,
-                                descriptor.clone(),
-                            ));
-                        }
                         self.install_descriptor(event_id, descriptor);
                     }
                 }
@@ -369,13 +339,15 @@ impl Cs2Adapter {
                         include_payload,
                     )?);
                 }
-                svc::USER_MESSAGE if self.collects_user_messages() => {
-                    self.tick_events.push(decode_user_message(tick, payload)?);
-                }
-                direct_type
+                svc::USER_MESSAGE if self.collects_user_messages() || self.collect_chat => {
+                    let event = decode_user_message(tick, payload)?;
                     if self.collects_user_messages()
-                        && awpy_command::is_user_message_type(direct_type) =>
-                {
+                        || crate::datasets::is_chat_message(event.msg_type)
+                    {
+                        self.tick_events.push(event);
+                    }
+                }
+                direct_type if is_collected_event => {
                     self.tick_events
                         .push(decode_direct_user_message(tick, direct_type, payload)?);
                 }
